@@ -95,7 +95,7 @@ test("authenticated webhooks validate HTTPS or exact loopback destinations", () 
   assert.ok(validate("invalid").errors.length);
 });
 test("invalid globs fail during load and leave valid siblings available", () => {
-  for (const pattern of ["!", "", "[invalid"]) {
+  for (const pattern of ["!", "", "[invalid", "[z-a]"]) {
     const result = parse({ ...spec, name: "broken", when: { changed: [pattern] } }, spec);
     assert.deepEqual(result.rules.map(r => r.name), ["review"]);
     assert.ok(result.errors[0].includes("Invalid changed glob " + JSON.stringify(pattern)));

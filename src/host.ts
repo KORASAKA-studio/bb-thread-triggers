@@ -5,6 +5,7 @@ import { mergeRules, parseRules, type Rule, type RuleSet } from "./rules.ts";
 import type { Diff } from "./match.ts";
 
 export function pathApi(path: string) {
+  if (path.startsWith("//")) return win32;
   return /^(?:[A-Za-z]:|\\\\)/.test(path) ? win32 : posix;
 }
 export async function readText(bb: BbPluginApi, hostId: string, path: string, signal: AbortSignal) {
@@ -56,7 +57,7 @@ const unavailable = z.object({ outcome: z.enum(["unavailable", "not_applicable"]
 const status = z.union([unavailable, z.object({ outcome: z.literal("available"),
   workspace: z.object({ branch: z.object({ defaultBranch: z.string() }) }) })]);
 const files = z.union([unavailable, z.object({ outcome: z.literal("available"),
-  files: z.array(z.object({ path: z.string(), additions: z.number(), deletions: z.number(), revision: z.string() })),
+  files: z.array(z.object({ path: z.string(), additions: z.number(), deletions: z.number(), revision: z.string(), changeKind: z.string() })),
   truncated: z.boolean(), shortstat: z.string(), mergeBaseRef: z.string().nullable() })]);
 export async function readDiff(bb: BbPluginApi, environmentId: string | null, signal: AbortSignal, base?: string): Promise<Diff> {
   const missing = (reason: string): Diff => ({ files: [], stat: "", base: "", problem: reason });
@@ -68,6 +69,7 @@ export async function readDiff(bb: BbPluginApi, environmentId: string | null, si
       if (result.outcome !== "available") return missing("git " + result.outcome);
       base = result.workspace.branch.defaultBranch;
     }
+    signal.throwIfAborted();
     const result = await bb.sdk.plugins.callRpc({ ...args, method: "files", outputSchema: files,
       input: { environmentId, target: { type: "all", mergeBaseBranch: base }, ignoreWhitespace: false } });
     if (result.outcome !== "available") return missing("git " + result.outcome);

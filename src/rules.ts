@@ -11,7 +11,7 @@ const glob = z.string().transform((pattern, ctx) => {
   const body = negative ? pattern.slice(1) : pattern;
   try {
     if (!body.trim()) throw new Error();
-    const matches = picomatch(body, { dot: true, nonegate: true, windows: false, strictBrackets: true });
+    const matches = picomatch(body, { dot: true, nonegate: true, windows: false, strictBrackets: true, debug: true });
     return { pattern, negative, matches };
   } catch {
     ctx.addIssue({ code: "custom", message: "Invalid changed glob " + JSON.stringify(pattern) });

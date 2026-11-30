@@ -35,6 +35,7 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
       for (const sql of statements.slice(index)) db.exec(sql);
       db.exec("PRAGMA user_version = " + statements.length);
     } },
+    experimental_hooks: { on: (name, fn) => { events[name] = fn; } },
     events: { on: (name, fn) => { events[name] = fn; } },
     log: { warn: msg => logs.push(msg), info: msg => logs.push(msg) },
     sdk: {
@@ -54,8 +55,8 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
         if (state.beforeRpc) await state.beforeRpc();
         if (!state.git) return outputSchema.parse({ outcome: "not_applicable" });
         return outputSchema.parse(method === "workspaceStatus" ? { outcome: "available", workspace: { branch: { defaultBranch: "trunk" } } } :
-          { outcome: "available", truncated: false, shortstat: "1 file", mergeBaseRef: "trunk", files: state.files ?
-            [{ path: "a.ts", revision: state.rev, additions: 1, deletions: 1 }] : [] });
+          { outcome: "available", truncated: false, shortstat: "1 file", mergeBaseRef: "trunk", files: state.paths ?? (state.files ?
+            [{ path: "a.ts", revision: state.rev, changeKind: "modified", additions: 1, deletions: 1 }] : []) });
       } },
       threads: { get: async () => thread, getPluginMetadata: async () => ({ threadTriggers: state.marked }),
         defaultExecutionOptions: async () => ({ model: "author" }), output: async () => ({ output: "last reply" }),
@@ -67,10 +68,11 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   };
   register(bb);
   return { state, rule, thread, calls, requests, children, logs, dispose, sdk: bb.sdk, db,
-    active: () => events["thread.active"]({ thread }),
-    failedRequest: id => events["turn.failed"]({ threadId: thread.id, requestId: id, turnId: null }),
+    dispatch: (context = {}) => events["message.dispatch"]({ thread, ...context }),
+    events,
+    failedRequest: (requestId, details = {}) => events["turn.failed"]({ threadId: thread.id, requestId, turnId: null, ...details }),
     idle: () => events["thread.idle"]({ thread, lastAssistantText: "z".repeat(4100) }),
-    fail: () => events["thread.failed"]({ thread, error: "failed test" }),
+    fail: () => events["turn.failed"]({ threadId: thread.id, requestId: state.rev, turnId: null, errorInfo: { category: "internal", providerCode: "failed test" } }),
     pending: () => events["interaction.pending"]({ thread, interaction: { turnId: state.turn } }),
     cli: (...args) => cli.run(args, { projectId: "p" }),
   };
@@ -169,7 +171,7 @@ test("idle events with empty diff use the recorded turn for dedupe", async t => 
   f.state.files = false;
   delete f.rule.when;
   await f.idle();
-  await f.fail();
+  await f.idle();
   f.state.turn = "next";
   await f.idle();
   assert.equal(f.children.length, 2);
@@ -187,11 +189,11 @@ test("failed requests before a provider turn each deliver once, regardless of ol
     if (types.includes("client/turn/rejected")) return [{ type: "client/turn/rejected", data: { requestId: "second", message: "provider rejected" } }];
     return [{ scope: { kind: "turn", turnId: "older" } }];
   };
-  await f.fail();
+  assert.equal(f.events["thread.failed"], undefined);
   await f.failedRequest("first");
-  await Promise.all([f.failedRequest("second"), f.failedRequest("second"), f.fail()]);
+  await Promise.all([f.failedRequest("second"), f.failedRequest("second")]);
   assert.equal(f.requests.length, 2);
-  assert.equal(f.requests[1].error, "provider rejected");
+  assert.equal(f.requests[1].error, "");
   assert.match((await f.cli("check", "parent", "--event", "thread.failed")).stdout, /already fired/);
   assert.ok(!typesSeen.includes("turn/started"));
 });
@@ -254,42 +256,128 @@ test("children inherit the parent section and support explicit section name or I
   assert.equal(f.children.length, 3);
   assert.equal(f.requests.length, 4);
 });
-test("dirty turn-start snapshot survives restart and compares against the same request and base", async t => {
+
+function file(path, revision = "1", changeKind = "modified") {
+  return { path, revision, changeKind, additions: 1, deletions: 0 };
+}
+
+test("persisted per-path baseline limits globs and prompts to dispatch edits", async t => {
   const first = fixture(t);
-  first.rule.when.base = "release";
-  await first.active();
+  first.rule.when = { changed: ["**/*.sql"] };
+  first.state.paths = [file("old.sql"), file("restore.sql"), file("kind.sql"), file("__proto__")];
+  assert.deepEqual(await first.dispatch(), { action: "proceed" });
   first.dispose();
   const f = fixture(t, first.db);
-  f.rule.when.base = "release";
-  assert.match((await f.cli("check", "parent")).stdout, /unchanged since turn-start snapshot/);
+  f.rule.when = { changed: ["**/*.sql"] };
+  f.state.paths = [...first.state.paths, file("new.ts")];
   await f.idle();
   assert.equal(f.children.length, 0);
-  f.state.rev = "edit";
-  assert.match((await f.cli("check", "parent")).stdout, /changed since turn-start snapshot/);
+  f.state.paths = [file("old.sql"), file("kind.sql", "1", "added"), file("new.sql"), file("__proto__")];
+  await f.idle();
+  const paths = f.requests[0].changedFiles;
+  assert.match(paths, /restore\.sql \(\+0 -0\)/);
+  assert.match(paths, /kind\.sql/);
+  assert.match(paths, /new\.sql/);
+  assert.doesNotMatch(paths, /old\.sql|__proto__/);
   await f.idle();
   assert.equal(f.children.length, 1);
-  f.state.turn = "missed-start";
-  f.state.rev = "next";
-  assert.match((await f.cli("check", "parent")).stdout, /no turn-start snapshot; using current diff/);
-  await f.idle();
-  assert.equal(f.children.length, 2);
 });
-test("idle waits for a concurrent active snapshot and later turns capture a new baseline", async t => {
+
+test("idle freezes its baseline before the next dispatch can replace it", async t => {
   const f = fixture(t);
+  await f.dispatch();
+  f.state.rev = "2";
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  f.state.beforeRpc = () => { entered.resolve(); return release.promise; };
-  const active = f.active();
-  await entered.promise;
+  f.sdk.threads.getPluginMetadata = async () => { entered.resolve(); await release.promise; return {}; };
   const idle = f.idle();
+  await entered.promise;
+  await f.dispatch();
   release.resolve();
-  await Promise.all([active, idle]);
-  assert.equal(f.children.length, 0);
-  f.state.turn = "second";
-  f.state.rev = "already-dirty";
-  await f.active();
-  await f.idle();
-  assert.equal(f.children.length, 0);
-  f.state.rev = "edited";
-  await f.idle();
+  await idle;
   assert.equal(f.children.length, 1);
+  assert.match((await f.cli("check", "parent")).stdout, /dispatch delta contains 0/);
+});
+
+test("late completion of an older dispatch cannot overwrite the newest baseline", async t => {
+  const f = fixture(t);
+  f.rule.when.base = "main";
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const rpc = f.sdk.plugins.callRpc;
+  let first = true;
+  f.sdk.plugins.callRpc = async args => {
+    const result = await rpc(args);
+    if (first) { first = false; entered.resolve(); await release.promise; }
+    return result;
+  };
+  const earlier = f.dispatch({ requestId: "older" });
+  await entered.promise;
+  f.state.rev = "2";
+  await f.dispatch({ requestId: "newer" });
+  release.resolve();
+  await earlier;
+  assert.equal(f.db.prepare("SELECT request FROM dispatch_baselines").get().request, "newer");
+  await f.idle();
+  assert.equal(f.children.length, 0);
+});
+
+test("dispatch timeout proceeds, clears the previous baseline and ignores a late SDK response", async t => {
+  const f = fixture(t);
+  await f.dispatch();
+  const release = Promise.withResolvers();
+  f.state.beforeRpc = () => release.promise;
+  const started = performance.now();
+  assert.deepEqual(await f.dispatch(), { action: "proceed" });
+  assert.ok(performance.now() - started < 4000);
+  release.resolve();
+  f.state.beforeRpc = undefined;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.db.prepare("SELECT maps FROM dispatch_baselines").get().maps, null);
+  assert.match((await f.cli("check", "parent")).stdout, /no dispatch baseline; using full current diff/);
+  await f.idle();
+  assert.match(f.logs.join(" "), /no dispatch baseline/);
+  assert.equal(f.children.length, 1);
+});
+
+test("dispatch caches rule eligibility and skips Git for projects without diff rules", async t => {
+  const f = fixture(t);
+  f.rule.when = {};
+  const reads = t.mock.method(f.sdk.projects, "get");
+  await f.dispatch();
+  await f.dispatch();
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(f.calls.length, 0);
+  f.thread.environmentId = "other";
+  f.sdk.projects.get = async () => { throw Error("unavailable"); };
+  assert.deepEqual(await f.dispatch(), { action: "proceed" });
+  assert.equal(f.db.prepare("SELECT maps FROM dispatch_baselines").get().maps, null);
+});
+
+test("failures dedupe by request even across diff edits and correlate only their own errors", async t => {
+  const f = fixture(t);
+  f.rule.when.base = "main";
+  f.sdk.threads.events.list = async () => [
+    { type: "system/error", scope: { kind: "thread" }, data: { message: "unscoped" } },
+    { type: "system/error", scope: { kind: "turn", turnId: "other" }, data: { message: "wrong" } },
+    { type: "system/error", scope: { kind: "turn", turnId: "mine" }, data: { message: "my failure" } },
+  ];
+  await f.failedRequest("a", { turnId: "mine" });
+  assert.equal(f.calls.length, 1);
+  await f.failedRequest("b", { turnId: "missing" });
+  f.state.rev = "changed-after-failure";
+  await f.failedRequest("a");
+  await f.failedRequest("c", { turnId: "mine", errorInfo: { category: "rate-limit", httpStatusCode: 429 } });
+  assert.deepEqual(f.requests.map(r => r.error), ["my failure", "", "rate-limit / 429"]);
+});
+
+test("forward and backward UNC paths select the same Windows source", async t => {
+  const f = fixture(t);
+  f.sdk.projects.get = async () => ({ name: "p", sources: [
+    { path: "C:\\wrong", hostId: "windows", isDefault: true },
+    { path: "\\\\Server\\Share\\Repo", hostId: "windows" },
+  ] });
+  f.sdk.environments.get = async () => ({ hostId: "windows", path: "//server/share/repo/" });
+  const paths = [];
+  f.sdk.hosts.pathsExist = async args => { paths.push(...args.paths); return { existence: {} }; };
+  await f.idle();
+  assert.ok(paths.includes("\\\\Server\\Share\\Repo\\.bb\\thread-triggers.yml"));
 });

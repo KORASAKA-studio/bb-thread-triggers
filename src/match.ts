@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Rule, EventName } from "./rules.ts";
 
-export interface FileChange { path: string; additions: number; deletions: number; revision: string }
+export interface FileChange { path: string; additions: number; deletions: number; revision: string; changeKind: string }
 export interface Diff { files: FileChange[]; stat: string; base: string; problem?: string }
 export interface Subject {
   projectId: string; projectName: string; title: string; provider: string; model: string;
@@ -48,7 +48,11 @@ export function describeMatch(rule: Rule, s: Subject, files: FileChange[]) {
   if (rule.when.changed || rule.when.codeChanged) facts.push(files.length + " matching changed files");
   return facts.join(", ");
 }
-export function fingerprint(files: FileChange[], turnId: string) {
-  const revisions = files.map(f => JSON.stringify([f.path.replaceAll("\\", "/"), f.revision])).sort();
+export function fingerprint(files: FileChange[], turnId: string, includeKind = false) {
+  const revisions = files.map(f => {
+    const identity = [f.path.replaceAll("\\", "/"), f.revision];
+    if (includeKind) identity.push(f.changeKind);
+    return JSON.stringify(identity);
+  }).sort();
   return createHash("sha256").update(JSON.stringify(revisions.length ? ["diff", revisions] : ["turn", turnId])).digest("hex");
 }
