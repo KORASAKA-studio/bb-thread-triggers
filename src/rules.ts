@@ -47,7 +47,7 @@ const schema = z.strictObject({
 export type Rule = z.infer<typeof schema> & { source: string };
 export interface RuleSet { rules: Rule[]; errors: string[] }
 
-export function parseRules(content: string, source: string): RuleSet {
+export function parseRules(content: string, source: string, detail: "safe" | "detailed" = "detailed"): RuleSet {
   const rules: Rule[] = [], errors: string[] = [];
   let raw: unknown;
   try {
@@ -72,9 +72,19 @@ export function parseRules(content: string, source: string): RuleSet {
   for (const [index, entry] of file.data.rules.entries()) {
     const result = schema.safeParse(entry);
     const label = source + " rule " + (index + 1) +
-      (entry && typeof entry === "object" && "name" in entry && typeof entry.name === "string" ? " (" + entry.name + ")" : "");
+      (detail === "detailed" && entry && typeof entry === "object" && "name" in entry && typeof entry.name === "string" ? " (" + entry.name + ")" : "");
     if (!result.success) {
-      for (const issue of result.error.issues) errors.push(label + " " + issue.path.join(".") + ": " + issue.message);
+      for (const issue of result.error.issues) {
+        const field = issue.path.join(".") || "rule";
+        let reason = issue.message;
+        if (detail === "safe") {
+          if (issue.code === "unrecognized_keys") reason = "Unknown field";
+          else if (field.startsWith("when.changed.")) reason = "Invalid changed-file pattern";
+          else if (field === "when.title") reason = "Invalid title expression";
+          else reason = "Invalid field value or combination";
+        }
+        errors.push(label + " " + field + ": " + reason);
+      }
       continue;
     }
     if (names.has(result.data.name)) { errors.push(label + ": duplicate name"); continue; }

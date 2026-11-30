@@ -15,7 +15,8 @@ export function createHistory(bb: BbPluginApi) {
     thread TEXT NOT NULL, environment TEXT NOT NULL, base TEXT NOT NULL, origin TEXT NOT NULL,
     boundaryAt INTEGER NOT NULL, capturedAt INTEGER NOT NULL, ref TEXT NOT NULL, paths TEXT,
     PRIMARY KEY (thread, environment, base, origin)
-  ) WITHOUT ROWID`]);
+  ) WITHOUT ROWID`, "ALTER TABLE triggers ADD COLUMN turnWork TEXT",
+    "CREATE UNIQUE INDEX trigger_turn_work ON triggers(rule,parent,turnWork)"]);
   const save = db.prepare(`INSERT INTO lifecycle_baselines VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(thread,environment,base,origin) DO UPDATE SET boundaryAt=excluded.boundaryAt,
       capturedAt=excluded.capturedAt,ref=excluded.ref,paths=excluded.paths
@@ -26,9 +27,10 @@ export function createHistory(bb: BbPluginApi) {
   const lookup = db.prepare(`SELECT capturedAt,ref,paths FROM lifecycle_baselines
     WHERE thread=? AND environment=? AND base=? AND origin<>? AND boundaryAt<=?
     ORDER BY boundaryAt DESC, capturedAt DESC LIMIT 1`);
-  const claim = db.prepare("INSERT OR IGNORE INTO triggers VALUES(?,?,?,?,NULL,?,?)");
+  const claim = db.prepare(`INSERT OR IGNORE INTO triggers
+    (time,rule,parent,fingerprint,spawnStatus,webhookStatus,turnWork) VALUES(?,?,?,?,?,?,?)`);
   const key = " WHERE rule=? AND parent=? AND fingerprint=?";
-  const seen = db.prepare("SELECT 1 FROM triggers" + key);
+  const seen = db.prepare("SELECT 1 FROM triggers WHERE rule=? AND parent=? AND (fingerprint=? OR turnWork=?)");
   const spawn = db.prepare("UPDATE triggers SET child=?, spawnStatus=?" + key);
   const webhook = db.prepare("UPDATE triggers SET webhookStatus=?" + key);
   const recent = db.prepare("SELECT time, rule, parent, child, spawnStatus, webhookStatus FROM triggers ORDER BY rowid DESC LIMIT ?");
@@ -43,8 +45,9 @@ export function createHistory(bb: BbPluginApi) {
         { capturedAt: number; ref: string; paths: string | null } | undefined;
       if (row) return { ...row, paths: row.paths && JSON.parse(row.paths) };
     },
-    claim: (id: string[], run: boolean, hook: boolean) => Boolean(claim.run(new Date().toISOString(), ...id, run ? "pending" : null, hook ? "pending" : null).changes),
-    seen: (id: string[]) => Boolean(seen.get(...id)),
+    claim: (id: string[], run: boolean, hook: boolean, turnWork: string | null) =>
+      Boolean(claim.run(new Date().toISOString(), ...id, run ? "pending" : null, hook ? "pending" : null, turnWork).changes),
+    seen: (id: string[], turnWork: string | null) => Boolean(seen.get(...id, turnWork)),
     spawned: (id: string[], child: string | null) => spawn.run(child, child ? "created" : "failed", ...id),
     delivered: (id: string[], status: string) => webhook.run(status, ...id),
     recent: (limit: number) => recent.all(limit),

@@ -103,5 +103,13 @@ test("invalid globs fail during load and leave valid siblings available", () => 
 });
 test("local install instructions install locked dependencies first", () => {
   const doc = readFileSync(new URL("../README.md", import.meta.url), "utf8");
-  assert.match(doc.split("## First rule")[0], /npm ci\r?\nbb plugin install E:\\Apps\\bb-thread-triggers --yes/);
+  assert.match(doc.split("## First rule")[0], /npm ci\r?\nbb plugin install \.\r?\n/);
+});
+
+test("marketplace overview ships beside the manifest in the supported format", () => {
+  const overview = readFileSync(new URL("../PLUGIN_OVERVIEW.md", import.meta.url), "utf8");
+  assert.ok(overview.length > 0 && overview.length <= 4000);
+  assert.doesNotMatch(overview, /^# |<html|!\[/mi);
+  assert.match(overview, /Thread Triggers by Korasaka/);
+  assert.match(overview, /MIT License/);
 });

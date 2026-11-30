@@ -13,7 +13,7 @@ export async function readText(bb: BbPluginApi, hostId: string, path: string, si
   if (!("content" in result) || result.contentEncoding !== "utf8") throw new Error("expected a UTF-8 text file");
   return result.content;
 }
-export async function loadRules(bb: BbPluginApi, globalPath: string, signal: AbortSignal, projectId?: string, environmentId?: string | null) {
+export async function loadRules(bb: BbPluginApi, globalPath: string, signal: AbortSignal, projectId?: string, environmentId?: string | null, detail: "safe" | "detailed" = "safe") {
   const project = projectId ? await bb.sdk.projects.get({ projectId, signal }) : undefined;
   const env = environmentId ? await bb.sdk.environments.get({ environmentId, signal }) : undefined;
   const source = project?.sources.find(s => s.hostId === env?.hostId && env?.path &&
@@ -29,7 +29,7 @@ export async function loadRules(bb: BbPluginApi, globalPath: string, signal: Abo
     const path = paths.find(p => existence[p]);
     if (!path) return;
     try {
-      const set = parseRules(await readText(bb, hostId, path, signal), path);
+      const set = parseRules(await readText(bb, hostId, path, signal), path, detail);
       for (const rule of set.rules) hosts.set(rule, hostId);
       sets.push(set);
     }

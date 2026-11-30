@@ -281,9 +281,18 @@ function clock(t) {
   t.mock.method(Date, "now", () => now);
   return n => { now = n; };
 }
-function started(f, seq, createdAt, type = "turn/started") {
-  f.sdk.threads.events.list = async () => [{ type, seq, createdAt, scope: { kind: "turn", turnId: "t" + seq },
-    data: type === "client/turn/requested" ? { target: { kind: "new-turn" }, requestId: "r" + seq } : {} }];
+function useRows(f, rows) {
+  f.sdk.threads.events.list = async ({ types, beforeSeq, limit }) => rows
+    .filter(r => types.includes(r.type) && (!beforeSeq || r.seq < Number(beforeSeq)))
+    .sort((a, b) => b.seq - a.seq).slice(0, Number(limit));
+}
+function turnRow(type, turnId, seq, createdAt, data = {}) {
+  return { type, seq, createdAt, scope: { kind: "turn", turnId }, data };
+}
+function started(f, seq, createdAt) {
+  f.state.turn = "t" + seq;
+  useRows(f, [turnRow("turn/started", f.state.turn, seq, createdAt),
+    turnRow("turn/completed", f.state.turn, seq + 1, createdAt)]);
 }
 
 test("creation is asynchronous and registers no admission hook or Git capture for an unrelated project", async t => {
@@ -309,7 +318,7 @@ test("timely creation baseline survives restart and idle rolls forward even when
   await f.idle();
   assert.equal(f.children.length, 0);
   assert.match(f.logs.join(" "), /pre-turn baseline/);
-  started(f, 2, 130, "client/turn/requested");
+  started(f, 2, 130);
   tick(140);
   f.state.paths = [file("old.sql"), file("kind.sql", "1", "added"), file("new.sql"), file("new.ts")];
   await f.idle();
@@ -410,4 +419,75 @@ test("forward and backward UNC paths select the same Windows source", async t =>
   f.sdk.hosts.pathsExist = async args => { paths.push(...args.paths); return { existence: {} }; };
   await f.idle();
   assert.ok(paths.includes("\\\\Server\\Share\\Repo\\.bb\\thread-triggers.yml"));
+});
+
+test("idle ignores newer rejected requests and nested completions across history pages", async t => {
+  const tick = clock(t), f = fixture(t);
+  await f.created();
+  tick(160);
+  const rows = [turnRow("turn/started", "outer", 1, 90), turnRow("turn/completed", "outer", 2, 110)];
+  for (let n = 0; n < 27; n++) {
+    rows.push(turnRow("turn/started", "nested" + n, 3 + 2*n, 120, { parentToolCallId: "tool" }),
+      turnRow("turn/completed", "nested" + n, 4 + 2*n, 130));
+  }
+  rows.push(turnRow("client/turn/requested", "unused", 90, 140, { target: { kind: "new-turn" } }),
+    turnRow("client/turn/rejected", "unused", 91, 150));
+  useRows(f, rows);
+  assert.match((await f.cli("check", "parent")).stdout, /baseline captured too late; using full current diff/);
+  rows.push(turnRow("turn/completed", "unmatched", 92, 155));
+  assert.match((await f.cli("check", "parent")).stdout, /turn start unavailable; using full current diff/);
+});
+
+test("a new turn can restore an earlier tree or repeat a previous delta", async t => {
+  const tick = clock(t), f = fixture(t);
+  f.state.paths = [];
+  await f.created();
+  for (const [i, paths] of [[file("a")], [file("a"), file("b")], [file("a")], [file("a"), file("b")]].entries()) {
+    started(f, i + 1, 110 + 20*i);
+    tick(120 + 20*i);
+    f.state.paths = paths;
+    await f.pending();
+    await f.idle();
+    assert.equal(f.requests.length, i + 1);
+  }
+  assert.match(f.requests[2].changedFiles, /b \(\+0 -0\)/);
+  assert.doesNotMatch(f.requests[2].changedFiles, /a \(/);
+});
+
+test("fallback pending and correlated idle share one claim within the provider turn", async t => {
+  const tick = clock(t), f = fixture(t);
+  await f.created();
+  f.state.rev = "edited";
+  f.state.turn = "t2";
+  tick(130);
+  useRows(f, []);
+  await f.pending();
+  started(f, 2, 110);
+  await f.idle();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.logs.join(" "), /using full current diff/);
+  assert.match(f.logs.join(" "), /pre-turn baseline/);
+});
+
+test("pre-turn rejection message takes priority over structured classification", async t => {
+  const f = fixture(t);
+  f.sdk.threads.events.list = async () => [{ type: "client/turn/rejected", data: { requestId: "r", message: "quota exhausted" } }];
+  await f.failedRequest("r", { errorInfo: { category: "rate-limit", httpStatusCode: 429 } });
+  await f.failedRequest("missing", { errorInfo: { category: "unauthorized" } });
+  assert.deepEqual(f.requests.map(r => r.error), ["quota exhausted", "unauthorized"]);
+});
+
+test("validation logs omit raw values, names and unknown keys while validate retains diagnostics", async t => {
+  const f = fixture(t);
+  const marker = randomUUID();
+  f.rule.name = marker;
+  f.rule.when.changed = ["[" + marker];
+  f.rule[marker] = true;
+  await f.idle();
+  assert.ok(!f.logs.join(" ").includes(marker));
+  assert.match(f.logs.join(" "), /rule 1 when.changed.0: Invalid changed-file pattern/);
+  assert.match(f.logs.join(" "), /Unknown field/);
+  const result = await f.cli("validate");
+  assert.equal(result.exitCode, 1);
+  assert.ok(result.stderr.includes("[" + marker));
 });

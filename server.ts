@@ -63,12 +63,18 @@ export default function register(bb: BbPluginApi) {
       title: thread.title ?? thread.titleFallback ?? "", provider: thread.providerId,
       model: options?.model ?? "", parentThreadId: thread.parentThreadId, ownChild: owned, event };
     const bases = baselineBases(loaded.rules, thread.projectId, subject.projectName);
-    const start = event === "thread.idle" && bases.length
-      ? await turnStart(bb, threadId, endAt, signal).catch(() => undefined) : undefined;
+    let pendingTurn = details.turnId;
+    if (dry && event === "interaction.pending") {
+      const pending = await bb.sdk.threads.interactions.list(args);
+      pendingTurn = pending.sort((a, b) => b.createdAt - a.createdAt)[0]?.turnId ?? undefined;
+    }
+    const compareTurn = event === "thread.idle" || (event === "interaction.pending" && !!pendingTurn);
+    const start = compareTurn && bases.length
+      ? await turnStart(bb, threadId, endAt, signal, pendingTurn).catch(() => undefined) : undefined;
     const origin = event === "thread.failed" ? "failed:" + details.failedRequest : "idle:" + (start?.seq ?? endAt);
     const diffs = new Map<string, Diff>();
     const captureTimes = new Map<string, number>();
-    let turn = details.turnId;
+    let turn = start?.turnId ?? pendingTurn;
     const failedRequest = details.failedRequest ?? (dry && event === "thread.failed" ? await latestRequest(threadId, signal) : undefined);
     for (const rule of loaded.rules) {
       signal.throwIfAborted();
@@ -81,12 +87,14 @@ export default function register(bb: BbPluginApi) {
           diffs.set(base, diff);
         }
         let candidates = diff.files;
-        if (event === "thread.idle" && !diff.problem) {
+        let deltaTurn: string | undefined;
+        if (event !== "thread.failed" && !diff.problem) {
           signal.throwIfAborted();
           const baseline = thread.environmentId && history.baseline(threadId, thread.environmentId, base, origin, endAt);
           let mode: string;
           if (start && baseline && baseline.paths && baseline.ref === diff.base && baseline.capturedAt < start.createdAt) {
             candidates = turnDelta(diff.files, baseline.paths);
+            deltaTurn = start.turnId;
             mode = "pre-turn baseline; delta contains " + candidates.length + " changed paths";
           } else {
             const why = !start ? "turn start unavailable" :
@@ -111,9 +119,15 @@ export default function register(bb: BbPluginApi) {
           if (row?.scope.kind === "turn") turn = row.scope.turnId;
           else reasons.push("no turn identity for dedupe");
         }
-        const key = [rule.name, threadId, fingerprint(event === "thread.failed" ? [] : diff.files, turn ?? "")];
+        const id = deltaTurn ? fingerprint(candidates, deltaTurn, "delta") :
+          fingerprint(event === "thread.failed" ? [] : diff.files, turn ?? "");
+        const key = [rule.name, threadId, id];
+        // A baseline may become available between pending and idle. Recognize
+        // the same full tree within this turn even when the two modes differ.
+        const scopeTurn = start?.turnId ?? pendingTurn;
+        const turnWork = event !== "thread.failed" && scopeTurn ? fingerprint(diff.files, scopeTurn, "delta") : null;
         signal.throwIfAborted();
-        if (!reasons.length && history.seen(key)) reasons.push("already fired for this fingerprint");
+        if (!reasons.length && history.seen(key, turnWork)) reasons.push("already fired for this fingerprint");
         if (reasons.length) {
           const message = rule.name + ": skipped — " + reasons.join(", ");
           messages.push(message);
@@ -160,7 +174,7 @@ export default function register(bb: BbPluginApi) {
         }
         messages.push(rule.name + ": matched — " + describeMatch(rule, subject, files) + (dry && prompt ? "\n" + prompt : ""));
         signal.throwIfAborted();
-        if (dry || !history.claim(key, Boolean(rule.run), Boolean(rule.webhook))) continue;
+        if (dry || !history.claim(key, Boolean(rule.run), Boolean(rule.webhook), turnWork)) continue;
         if (spawnProblem) history.spawned(key, null);
         else if (rule.run && thread.environmentId) {
           const run = rule.run;
@@ -224,14 +238,14 @@ export default function register(bb: BbPluginApi) {
       const thread = await bb.sdk.threads.get({ threadId: p.threadId, signal });
       let error = p.errorInfo ? [p.errorInfo.category, p.errorInfo.providerCode, p.errorInfo.httpStatusCode]
         .filter(value => value != null).join(" / ") : "";
-      if (!error) {
+      if (!p.turnId || !error) {
         let beforeSeq: string | undefined;
         while (!signal.aborted) {
           const rows = await bb.sdk.threads.events.list({ threadId: p.threadId, signal, beforeSeq,
             order: "desc", limit: "50", types: p.turnId ? ["system/error", "provider/error"] : ["client/turn/rejected"] }).catch(() => []);
           const row = rows.find(r => p.turnId ? r.scope.kind === "turn" && r.scope.turnId === p.turnId :
             r.type === "client/turn/rejected" && r.data.requestId === p.requestId);
-          if (row?.type === "system/error" || row?.type === "provider/error" || row?.type === "client/turn/rejected") { error = row.data.message; break; }
+          if (row?.type === "system/error" || row?.type === "provider/error" || row?.type === "client/turn/rejected") { error = row.data.message || error; break; }
           if (rows.length < 50) break;
           beforeSeq = String(rows[rows.length - 1].seq);
         }
@@ -268,7 +282,7 @@ export default function register(bb: BbPluginApi) {
           return ok(values.json ? JSON.stringify(rows) : rows.map(r => Object.values(r as object).map(v => v ?? "-").join("\t")).join("\n") || "No history");
         }
         const config = await settings.get();
-        const result = await loadRules(bb, config.globalRulesPath, cliSignal, typeof values.project === "string" ? values.project : ctx.projectId);
+        const result = await loadRules(bb, config.globalRulesPath, cliSignal, typeof values.project === "string" ? values.project : ctx.projectId, undefined, command === "validate" ? "detailed" : "safe");
         const list = result.rules.map(r => ({ name: r.name, source: r.source, enabled: r.enabled, on: r.on }));
         const stdout = command === "validate" ? result.rules.length + " valid rules" : values.json ? JSON.stringify(list) :
           list.map(r => r.name + "\t" + r.source + (r.enabled ? "" : " (disabled)")).join("\n") || "No effective rules";

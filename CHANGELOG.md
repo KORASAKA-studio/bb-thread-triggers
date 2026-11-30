@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Correlate completed top-level turns with their own start events. Baseline-mode claims use the turn ID and per-path delta for both pending and idle notifications.
+- Prefer the failed request's rejection message for pre-turn failures. Keep raw validation details in CLI diagnostics and use fixed reasons in plugin logs.
+- Document installation from the checkout root and add a marketplace overview.
+
 - Removed the message admission hook. Capture first-turn baselines asynchronously on thread creation and roll them forward after idle or failure, even when no rule fires.
 - Compare capture times with turn start times. Logs and dry runs report either a per-path delta or the reason for full-diff fallback.
 - Use one path-and-revision fingerprint across idle and pending events. Look up pre-turn rejection messages by failed request ID.
