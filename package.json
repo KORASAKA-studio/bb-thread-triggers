@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "author": "Korasaka",
   "license": "MIT",
+  "homepage": "https://github.com/KORASAKA-studio/bb-thread-triggers#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KORASAKA-studio/bb-thread-triggers.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KORASAKA-studio/bb-thread-triggers/issues"
+  },
   "type": "module",
   "engines": {
     "bb": ">=0.50.1 <0.51.0",
