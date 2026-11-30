@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { parseRules, mergeRules } from "../src/rules.ts";
+import { filterFiles, fingerprint, isOwnChild, match } from "../src/match.ts";
+import { render, renderPrompt } from "../src/template.ts";
+
+const spec = { name: "review", on: "thread.idle", run: { provider: "codex", model: "one", prompt: "Review" } };
+const parse = (...rules) => parseRules(JSON.stringify({ version: 1, rules }), "project.json");
+const rule = parse(spec).rules[0];
+const subject = { event: "thread.idle", provider: "codex", model: "one", projectId: "p", projectName: "App", title: "fix button" };
+const file = { path: "src/a.ts", additions: 1, deletions: 1, revision: "one" };
+const diff = { files: [file], stat: "", base: "main" };
+
+test("example YAML parses and every prompt file exists", () => {
+  const url = new URL("../examples/thread-triggers.yml", import.meta.url);
+  const result = parseRules(readFileSync(url, "utf8"), url.pathname);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.rules.length, 3);
+  for (const r of result.rules) {
+    assert.equal(r.run.skipIfSameModel, true);
+    assert.match(readFileSync(new URL(r.run.promptFile, url), "utf8"), /Checked \/ Not checked/);
+  }
+});
+test("validation isolates bad regex, event, prompt and unknown keys", () => {
+  const result = parse({ ...spec, when: { title: "[" } }, { ...spec, on: "other" },
+    { ...spec, run: { ...spec.run, promptFile: "file" } }, { ...spec, whn: {} }, spec);
+  assert.equal(result.errors.length, 4);
+  assert.deepEqual(result.rules, [rule]);
+});
+test("rejects malformed documents, versions, duplicate names and missing actions", () => {
+  for (const [input, path] of [["version: [", "a.yml"], ["{", "a.json"], ["version: 2\nrules: []", "a.yml"]])
+    assert.equal(parseRules(input, path).errors.length, 1);
+  assert.equal(parse(spec, spec).errors.length, 1);
+  assert.equal(parse({ name: "empty", on: "thread.failed" }).errors.length, 1);
+});
+test("project override can disable a global rule", () => {
+  const other = { ...spec, name: "independent" };
+  const result = mergeRules(parse(spec, other), parse({ ...spec, enabled: false }));
+  assert.deepEqual(result.rules.map(r => [r.name, r.enabled]), [["review", false], ["independent", true]]);
+});
+test("globs normalize Windows paths and apply exclusions regardless of order", () => {
+  const files = ["src\\db\\a.sql", "src/db/a.md", "docs/a.sql", ".config/test"].map(path => ({ ...file, path }));
+  assert.deepEqual(filterFiles(files, ["!**/*.md", "src/**"]), [files[0]]);
+  assert.deepEqual(filterFiles(files, ["!src/**"]), files.slice(2));
+});
+test("event arrays, project id/name, title and provider conditions", () => {
+  const multi = parse({ ...spec, on: ["interaction.pending", "thread.failed"],
+    when: { projects: ["App"], providers: ["codex"], title: "^fix" } }).rules[0];
+  assert.deepEqual(match(multi, { ...subject, event: "thread.failed" }, diff).reasons, []);
+  assert.equal(match(multi, { ...subject, title: "", projectName: "", provider: "" }, diff).reasons.length, 4);
+});
+test("codeChanged uses filtered files and declines non-git or incomplete diffs", () => {
+  const r = { ...rule, when: { codeChanged: true } };
+  assert.equal(match(r, subject, { ...diff, files: [] }).reasons.length, 1);
+  assert.equal(match(r, subject, { ...diff, problem: "git not_applicable" }).reasons[0], "git not_applicable");
+  assert.equal(match({ ...r, when: { changed: ["*.css"], codeChanged: true } }, subject, diff).reasons.length, 1);
+  assert.deepEqual(match(r, subject, diff).reasons, []);
+});
+test("skipIfSameModel compares both provider and model", () => {
+  const r = { ...rule, run: { ...rule.run, skipIfSameModel: true } };
+  assert.deepEqual(match(r, subject, diff).reasons, ["same provider and model"]);
+  assert.deepEqual(match(r, { ...subject, provider: "other" }, diff).reasons, []);
+});
+test("origin and metadata guard own children even with topLevelOnly disabled", () => {
+  assert.ok(isOwnChild("plugin", "plugin"));
+  assert.ok(isOwnChild("plugin", null, { threadTriggers: true }));
+  assert.equal(isOwnChild("plugin", "other", {}), false);
+  assert.deepEqual(match({ ...rule, topLevelOnly: false }, { ...subject, ownChild: true }, diff).reasons, ["own child thread"]);
+  assert.equal(match(rule, { ...subject, parentThreadId: "parent" }, diff).reasons.length, 1);
+});
+test("templates replace once, leave unknown names empty and add fallback context", () => {
+  const vars = { "thread.id": "parent", changedFiles: "a (+1 -0)", outputTail: "{{nested}}" };
+  assert.equal(render("{{ outputTail }}:{{unknown}}:{{constructor}}", vars), "{{nested}}::");
+  assert.equal(renderPrompt("{{ changedFiles }}", vars), vars.changedFiles);
+  assert.match(renderPrompt("Review", vars), /Parent thread: parent\nChanged files:\na \(\+1 -0\)/);
+});
+test("fingerprints are order-independent, revision-sensitive and turn-scoped without files", () => {
+  const other = { ...file, path: "b" };
+  assert.equal(fingerprint([file, other], "A"), fingerprint([other, file], "B"));
+  assert.notEqual(fingerprint([file], "A"), fingerprint([{ ...file, revision: "two" }], "A"));
+  assert.notEqual(fingerprint([], "A"), fingerprint([], "B"));
+});

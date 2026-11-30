@@ -1,0 +1,56 @@
+import { createHash } from "node:crypto";
+import picomatch from "picomatch";
+import type { Rule, EventName } from "./rules.ts";
+
+export interface FileChange { path: string; additions: number; deletions: number; revision: string }
+export interface Diff { files: FileChange[]; stat: string; base: string; problem?: string }
+export interface Subject {
+  projectId: string; projectName: string; title: string; provider: string; model: string;
+  parentThreadId: string | null; ownChild: boolean; event: EventName;
+}
+export function isOwnChild(pluginId: string, origin: string | null, metadata?: Record<string, unknown>) {
+  return origin === pluginId || metadata?.threadTriggers === true;
+}
+export function filterFiles(files: FileChange[], patterns?: string[]) {
+  if (!patterns) return files;
+  const compile = (glob: string) => picomatch(glob, { dot: true, nonegate: true, windows: false });
+  const include = patterns.filter(p => !p.startsWith("!")).map(compile);
+  const exclude = patterns.filter(p => p.startsWith("!")).map(p => compile(p.slice(1)));
+  return files.filter(file => {
+    const path = file.path.replaceAll("\\", "/");
+    return (!include.length || include.some(matches => matches(path))) && !exclude.some(matches => matches(path));
+  });
+}
+export function match(rule: Rule, s: Subject, diff: Diff) {
+  const w = rule.when, reasons: string[] = [];
+  if (s.ownChild) reasons.push("own child thread");
+  if (!rule.enabled) reasons.push("rule disabled");
+  if (rule.topLevelOnly && s.parentThreadId) reasons.push("parentThreadId set with topLevelOnly");
+  if (!rule.on.includes(s.event)) reasons.push("event " + s.event + " outside " + rule.on.join(", "));
+  if (w.projects && !w.projects.some(p => p === s.projectId || p === s.projectName)) reasons.push("project outside projects filter");
+  if (w.title && !new RegExp(w.title).test(s.title)) reasons.push("title fails regex " + w.title);
+  if (w.providers && !w.providers.includes(s.provider)) reasons.push("provider " + s.provider + " outside providers filter");
+  if (rule.run?.skipIfSameModel && rule.run.provider === s.provider && rule.run.model === s.model) reasons.push("same provider and model");
+  const files = filterFiles(diff.files, w.changed);
+  if (w.changed || w.codeChanged) {
+    if (diff.problem) reasons.push(diff.problem);
+    else if (!files.length) reasons.push(w.changed ? "no changed path matches " + w.changed.join(", ") : "codeChanged requires a non-empty diff");
+  }
+  return { files, reasons };
+}
+
+export function describeMatch(rule: Rule, s: Subject, files: FileChange[]) {
+  const facts = ["event " + s.event];
+  if (rule.topLevelOnly) facts.push("top-level thread");
+  if (rule.when.projects) facts.push("project " + s.projectName + " (" + s.projectId + ")");
+  if (rule.when.title) facts.push("title matches " + rule.when.title);
+  if (rule.when.providers) facts.push("provider " + s.provider);
+  if (rule.run?.skipIfSameModel) facts.push("reviewer differs from " + s.provider + "/" + s.model);
+  if (rule.when.changed) facts.push("paths match " + rule.when.changed.join(", "));
+  if (rule.when.changed || rule.when.codeChanged) facts.push(files.length + " matching changed files");
+  return facts.join(", ");
+}
+export function fingerprint(files: FileChange[], turnId: string) {
+  const revisions = files.map(f => JSON.stringify([f.path.replaceAll("\\", "/"), f.revision])).sort();
+  return createHash("sha256").update(JSON.stringify(revisions.length ? ["diff", revisions] : ["turn", turnId])).digest("hex");
+}

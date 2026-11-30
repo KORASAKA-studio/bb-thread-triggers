@@ -1,0 +1,37 @@
+{
+  "name": "bb-plugin-thread-triggers",
+  "version": "0.1.0",
+  "author": "Korasaka",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50.1 <0.51.0",
+    "bbPluginSdk": ">=0.6.157 <0.7.0"
+  },
+  "bb": {
+    "name": "Thread Triggers",
+    "branding": { "icon": "Workflow" },
+    "description": "Start visible child threads and send webhooks from project and global rules.",
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build ."
+  },
+  "dependencies": {
+    "picomatch": "^4.0.3",
+    "yaml": "^2.8.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/node": "^24.0.0",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/picomatch": "^4.0.2",
+    "typescript": "~5.9.3"
+  }
+}

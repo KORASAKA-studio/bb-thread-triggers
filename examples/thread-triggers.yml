@@ -1,0 +1,41 @@
+version: 1
+rules:
+  - name: general-review
+    on: thread.idle
+    when:
+      codeChanged: true
+      changed: ["**/*","!**/docs/**","!**/*.{md,mdx,rst,adoc}"]
+    run:
+      title: "general-review: {{thread.title}}"
+      promptFile: skills/review-general.md
+      provider: codex
+      model: gpt-6.2-sol
+      reasoning: medium
+      permissionMode: auto
+      skipIfSameModel: true
+  - name: db-review
+    on: thread.idle
+    when:
+      codeChanged: true
+      changed: ["**/*.sql","**/migrations/**","**/db/**","**/*repository*"]
+    run:
+      title: "db-review: {{thread.title}}"
+      promptFile: skills/review-database.md
+      provider: codex
+      model: gpt-6.2-sol
+      reasoning: medium
+      permissionMode: auto
+      skipIfSameModel: true
+  - name: ui-review
+    on: thread.idle
+    when:
+      codeChanged: true
+      changed: ["**/*.{tsx,jsx,vue,svelte,css,scss,html}"]
+    run:
+      title: "ui-review: {{thread.title}}"
+      promptFile: skills/review-ui.md
+      provider: codex
+      model: gpt-6.2-sol
+      reasoning: medium
+      permissionMode: auto
+      skipIfSameModel: true

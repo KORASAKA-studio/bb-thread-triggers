@@ -1,0 +1,157 @@
+# Thread Triggers
+
+Thread Triggers by Korasaka starts a visible child thread, sends a webhook, or does both when a bb thread finishes, fails or waits for input. Use a different model to review the author's changes, route migrations to a database reviewer, or send a failure notification to a service. Each matching rule acts independently.
+
+## Install
+
+From the local checkout on Windows, run:
+
+```powershell
+bb plugin install E:\Apps\bb-thread-triggers --yes
+```
+
+After publication, replace `<repository-url>` with the HTTPS clone URL of the published repository:
+
+```text
+bb plugin install git:<repository-url>@main --yes
+```
+
+Version 0.1.0 targets bb 0.50.1 and SDK 0.6.157. The plugin reads files on their bb host and uses the built-in Git plugin for diffs. Its runtime requires no shell or Git command-line scripts.
+
+## First rule
+
+Save this as `.bb/thread-triggers.yml` in the project's registered source directory. Choose a provider and model available in your bb installation.
+
+```yaml
+version: 1
+rules:
+  - name: migration-review
+    on: thread.idle
+    when:
+      changed: ["**/migrations/**", "**/*.sql"]
+      codeChanged: true
+    run:
+      title: "Migration review: {{thread.title}}"
+      prompt: |
+        Do not modify files or commit. Check these changes for data loss,
+        missing indexes and rollback safety. Report findings with file and line.
+        {{changedFiles}}
+      provider: codex
+      model: gpt-6.2-sol
+      reasoning: medium
+      skipIfSameModel: true
+```
+
+Run `bb thread-triggers validate --project <id>` and preview the result with `bb thread-triggers check <threadId>`. After a matching event, the child appears under the parent and reuses its environment. Parent notifications are off.
+
+For the full example, copy the example rules file and its adjacent `skills/` directory together into your project's `.bb/`. The three rules cover general code changes outside docs, database changes, and UI changes. A migration can trigger both the general and database reviewers. Each prompt requests read-only review and a list of findings followed by “Checked / Not checked”. [Example rules](examples/thread-triggers.yml) · [Reviewer prompts](examples/skills)
+
+## Rule files
+
+The plugin reads `globalRulesPath` from plugin settings. The default is `~/.bb/thread-triggers.yml`, with `~` resolved on the environment host. Use an absolute path or a home-relative path. The project file is the first existing `.bb/thread-triggers.yml`, `.yaml` or `.json` (same basename, in that order). Project lookups prefer a registered source on the environment's host and fall back to the default project source. Prompts and rules use UTF-8.
+
+Both scopes apply. A valid project rule replaces the entire global rule with the same name. To opt out locally, override the global rule with a valid disabled rule. Each file must contain `version: 1` and a `rules` array. A malformed document produces a file error. A malformed rule produces a diagnostic with its source and position while other valid rules remain effective. Within a file, the first valid occurrence of a name wins.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required unique rule ID within the file. Used for overrides, history and dedupe. |
+| `enabled` | Defaults to true. False disables all actions for this rule. |
+| `on` | Required event or nonempty event list. Use `thread.idle`, `thread.failed` or `interaction.pending`. |
+| `topLevelOnly` | Defaults to true. Set false to include threads with parents. This plugin's own children are always skipped, by origin or plugin metadata. |
+| `when` | Optional filters. All specified conditions must pass. |
+| `when.projects` | List of project IDs or names. An exact match with any entry passes. |
+| `when.title` | JavaScript regular expression string for the parent title, including its fallback title. |
+| `when.providers` | List of allowed parent provider IDs. |
+| `when.changed` | List of picomatch globs over repository-relative paths. At least one file must match an inclusion and survive every exclusion (`!pattern`). With exclusions alone, inclusion defaults to all files. Use slash-separated patterns. Dotfiles participate. |
+| `when.codeChanged` | True requires a nonempty file list after filtering. |
+| `when.base` | Merge-base branch override. Defaults to the workspace's default branch from the Git plugin. |
+| `run` | Child thread action. Specify this, `webhook`, or both. |
+| `run.title` | Title template. Default is `{{rule.name}}: {{thread.title}}`. |
+| `run.prompt` | Inline prompt template. Supply exactly one of `prompt` and `promptFile`. |
+| `run.promptFile` | Prompt template file, absolute or relative to the directory of the defining rule file. |
+| `run.provider`, `run.model` | Required provider ID and model ID for the child. |
+| `run.reasoning` | Optional provider-supported reasoning level, such as `medium`. |
+| `run.permissionMode` | Optional bb mode, one of `auto`, `accept-edits` or `full`. Omitted options use bb defaults. |
+| `run.skipIfSameModel` | Defaults to false. True skips the whole rule when both provider and model match the parent's execution options. |
+| `webhook.url` | HTTP(S) endpoint for a JSON POST with the template variables as flat string fields. |
+| `webhook.secretSetting` | Optional. Set to `webhookSecret` to send the plugin secret setting as a Bearer token. A missing requested token fails delivery. |
+
+A webhook-only failure rule fits in a few lines:
+
+```yaml
+version: 1
+rules:
+  - name: report-failure
+    on: thread.failed
+    webhook:
+      url: https://example.org/events
+      secretSetting: webhookSecret
+```
+
+## Template variables
+
+Use `{{name}}` in prompts and titles. Spaces inside the braces are optional. Unknown names expand to an empty string. Substitution happens once.
+
+| Variable | Value |
+| --- | --- |
+| `thread.id`, `thread.title` | Parent ID and display title. |
+| `thread.provider`, `thread.model` | Parent provider ID and resolved model. |
+| `project.id`, `project.name` | Parent project ID and name. |
+| `event`, `rule.name` | Triggering event and effective rule name. |
+| `changedFiles` | Matching files, one per line as `path (+a -d)`. |
+| `changedCount` | Number of matching files. |
+| `diffStat` | Git's short summary for the full comparison. |
+| `baseRef` | Resolved merge-base reference or selected branch. |
+| `outputTail` | Last 4,000 UTF-16 code units of the parent's last assistant output. |
+| `error` | Failure message for `thread.failed`, empty when unavailable. |
+
+When a prompt uses neither `changedFiles` nor `outputTail`, a footer supplies the parent ID and up to 20 matching paths. Use `{{changedFiles}}` explicitly for the complete list.
+
+## CLI
+
+| Command | Result |
+| --- | --- |
+| `bb thread-triggers rules [--project <id>] [--json]` | Effective rule names, source paths and enabled flags. JSON also includes events. |
+| `bb thread-triggers validate [--project <id>]` | Parses both scopes, reports rule errors and returns a nonzero exit code on invalid configuration. |
+| `bb thread-triggers check <threadId> [--event thread.idle]` | Evaluates current rules against the thread and current diff, explains decisions and prints the prompt for each eligible child. Reads history to explain duplicates. No actions or history writes. |
+| `bb thread-triggers history [--limit N] [--json]` | Newest attempts first, with UTC time, rule, parent ID, child ID, spawn status and webhook status. Default limit is 30. |
+
+Without `--project`, rules and validate use the CLI's project context when available. Outside a project they inspect global rules on the primary host.
+
+## Delivery and limitations
+
+- Git's `all` comparison includes committed branch changes since the merge base, uncommitted changes and untracked files. It describes the shared environment at evaluation time. Other threads can change that environment.
+- Git-dependent filters skip non-Git environments, unavailable comparisons and truncated file lists. The log and dry run explain the skip. Rules without those filters can act with empty diff context.
+- SQLite reserves each combination of rule name, parent ID and fingerprint before dispatch. The SHA-256 fingerprint covers the sorted paths and revisions of the full diff. Without a diff, the plugin uses the interaction turn ID or the latest recorded turn. If no turn identity is available it skips the action.
+- A claim covers both actions and all subscribed event types. A later edit can produce another review. Repeated events, failed deliveries and process restarts preserve the claim. An interrupted dispatch may leave a pending history entry. There is no automatic retry. A webhook times out after ten seconds and redirects are never followed.
+- Model IDs, reasoning levels and permissions depend on the selected provider. A child requires a reusable parent environment. A dry run previews the current state and cannot reconstruct a historical diff.
+
+## Security
+
+Reviewers run with the same permissions as any bb thread using that provider and permission mode. The example prompts instruct reviewers to leave files and commits untouched. Enforce read-only access in the execution environment when a hard boundary is required.
+
+Treat project rules, global rules and prompt files as trusted automation. Anyone who can edit them can select a model, read a prompt file accessible on that host, and direct webhook traffic. An endpoint receives thread output, changed paths and failure details. A rule that names `webhookSecret` can send that token to its chosen URL. Only configure a token when you trust every participating project and its rule authors. Use HTTPS and a dedicated, narrowly scoped token. Store the token in plugin settings. History records delivery status and IDs. The plugin does not log tokens, request headers, webhook URLs or response bodies.
+
+## Development
+
+Use Node.js 24 and the matching bb installation. From the checkout, run:
+
+```text
+npm ci
+bb plugin types .
+npm test
+npm run typecheck
+bb plugin build .
+```
+
+The pure rule, match and template tests run without bb. Integration tests exercise the registered event and CLI handlers with a mocked SDK and an in-memory SQLite database.
+
+## Credits
+
+- The Hooks plugin informed event payloads, variable substitution and CLI registration. [bb-plugin-hooks](https://github.com/MacHatter1/bb-plugin-hooks)
+- The marketplace review template inspired visible follow-up reviews that reuse the parent's environment and guard against loops. [bb-hooks-marketplace](https://github.com/MacHatter1/bb-hooks-marketplace)
+- SlopCop inspired prompt-and-path review rules and the explanatory dry-run command. [SlopCop](https://github.com/SawyerHood/sawyer-plugins/tree/main/plugins/slopcop)
+
+## Name and trademarks
+
+“Korasaka” and “Thread Triggers” are names of Korasaka. You may fork and use the code under the MIT License. Forks and modified versions must use a different name and must not present themselves as official, made by Korasaka, or endorsed by Korasaka. Mentioning the original is fine, for example “based on Thread Triggers by Korasaka”. [Name and trademarks](TRADEMARKS.md) · [MIT License](LICENSE)
