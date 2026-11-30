@@ -469,6 +469,121 @@ test("fallback pending and correlated idle share one claim within the provider t
   assert.match(f.logs.join(" "), /pre-turn baseline/);
 });
 
+test("pending without a turn ID and correlated idle deliver once, including after restart", async t => {
+  const tick = clock(t), first = fixture(t);
+  await first.created();
+  tick(130);
+  first.state.rev = "edited";
+  first.state.turn = null;
+  await first.pending();
+  assert.equal(first.requests.length, 1);
+  first.dispose();
+  const f = fixture(t, first.db);
+  f.state.rev = "edited";
+  started(f, 2, 110);
+  assert.match((await f.cli("check", "parent")).stdout, /already fired/);
+  await f.idle();
+  tick(140);
+  await f.idle();
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.children.length, 0);
+  assert.equal(JSON.parse((await f.cli("history", "--json")).stdout).length, 1);
+});
+
+test("baseline pending and idle with failed event history deliver once across idle replays", async t => {
+  const tick = clock(t), f = fixture(t);
+  await f.created();
+  started(f, 2, 110);
+  tick(130);
+  f.state.rev = "edited";
+  await f.pending();
+  assert.match(f.logs.join(" "), /pre-turn baseline/);
+  f.sdk.threads.events.list = async () => { throw Error("history unavailable"); };
+  await f.idle();
+  tick(140);
+  await f.idle();
+  assert.match(f.logs.join(" "), /using full current diff/);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.children.length, 1);
+});
+
+test("a consumed pending correlation allows a later turn to restore the same tree", async t => {
+  const tick = clock(t), f = fixture(t);
+  f.state.paths = [];
+  await f.created();
+  started(f, 1, 110);
+  tick(120);
+  f.state.paths = [file("a")];
+  f.state.turn = null;
+  await f.pending();
+  await f.idle();
+  assert.equal(f.requests.length, 1);
+  started(f, 2, 130);
+  tick(140);
+  f.state.paths.push(file("b"));
+  await f.idle();
+  started(f, 3, 150);
+  tick(160);
+  f.state.paths = [file("a")];
+  await f.idle();
+  assert.equal(f.requests.length, 3);
+  assert.match(f.requests[2].changedFiles, /b \(\+0 -0\)/);
+});
+
+test("a new active turn expires an unresolved pending claim even when the prior idle was missed", async t => {
+  const tick = clock(t), f = fixture(t);
+  await f.created();
+  tick(120);
+  f.state.rev = "edited";
+  f.state.turn = null;
+  await f.pending();
+  await f.events["thread.active"]({ thread: f.thread });
+  started(f, 2, 130);
+  tick(140);
+  await f.idle();
+  assert.equal(f.requests.length, 2);
+});
+
+test("a later recorded turn start excludes a pending claim left open across downtime", async t => {
+  const tick = clock(t), first = fixture(t);
+  await first.created();
+  tick(120);
+  first.state.rev = "edited";
+  first.state.turn = null;
+  await first.pending();
+  first.dispose();
+  const f = fixture(t, first.db);
+  f.state.rev = "edited";
+  started(f, 2, 130);
+  tick(140);
+  await f.idle();
+  assert.equal(f.children.length, 1);
+});
+
+test("an idle evaluation that finishes ahead of unresolved pending still shares its claim", async t => {
+  const tick = clock(t), f = fixture(t);
+  await f.created();
+  started(f, 2, 110);
+  tick(130);
+  f.state.turn = null;
+  f.state.rev = "edited";
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const read = f.sdk.threads.getPluginMetadata;
+  f.sdk.threads.getPluginMetadata = async args => {
+    f.sdk.threads.getPluginMetadata = read;
+    entered.resolve();
+    await gate.promise;
+    return read(args);
+  };
+  const pending = f.pending();
+  await entered.promise;
+  await f.idle();
+  gate.resolve();
+  await pending;
+  assert.equal(f.children.length, 1);
+  assert.equal(f.requests.length, 1);
+});
+
 test("pre-turn rejection message takes priority over structured classification", async t => {
   const f = fixture(t);
   f.sdk.threads.events.list = async () => [{ type: "client/turn/rejected", data: { requestId: "r", message: "quota exhausted" } }];

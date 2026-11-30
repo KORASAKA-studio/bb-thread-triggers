@@ -23,6 +23,11 @@ export default function register(bb: BbPluginApi) {
     webhookSecret: { type: "string", label: "Webhook bearer token", secret: true },
   });
   const history = createHistory(bb);
+  bb.events.on("thread.active", ({ thread }) => {
+    if (signal.aborted) return;
+    try { history.expireCycle(thread.id); }
+    catch { bb.log.warn(thread.id + ": cannot expire pending correlation"); }
+  });
   bb.events.on("thread.created", async ({ thread }) => {
     const env = thread.environmentId;
     if (!env || signal.aborted || thread.originPluginId === bb.pluginId) return;
@@ -48,6 +53,8 @@ export default function register(bb: BbPluginApi) {
     let owned = isOwnChild(bb.pluginId, thread.originPluginId);
     const endAt = details.observedAt ?? thread.updatedAt ?? Date.now();
     signal.throwIfAborted();
+    // Both handlers retain the same token even if their async reads finish out of order.
+    const cycle = !owned && event !== "thread.failed" ? history.pendingCycle(threadId, event, endAt, details.turnId, dry) : undefined;
     if (!owned) owned = isOwnChild(bb.pluginId, thread.originPluginId, await bb.sdk.threads.getPluginMetadata({ threadId, signal }));
     if (owned && !dry) return messages;
     const config = await settings.get();
@@ -126,8 +133,11 @@ export default function register(bb: BbPluginApi) {
         // the same full tree within this turn even when the two modes differ.
         const scopeTurn = start?.turnId ?? pendingTurn;
         const turnWork = event !== "thread.failed" && scopeTurn ? fingerprint(diff.files, scopeTurn, "delta") : null;
+        const pairWork = cycle && rule.on.includes("interaction.pending") && rule.on.includes("thread.idle") &&
+          (!cycle.turn || !scopeTurn || cycle.turn === scopeTurn) && (!start || cycle.pendingAt >= start.createdAt)
+          ? fingerprint(diff.files, cycle.token, "delta") : null;
         signal.throwIfAborted();
-        if (!reasons.length && history.seen(key, turnWork)) reasons.push("already fired for this fingerprint");
+        if (!reasons.length && history.seen(key, turnWork, pairWork, dry)) reasons.push("already fired for this fingerprint");
         if (reasons.length) {
           const message = rule.name + ": skipped — " + reasons.join(", ");
           messages.push(message);
@@ -174,7 +184,7 @@ export default function register(bb: BbPluginApi) {
         }
         messages.push(rule.name + ": matched — " + describeMatch(rule, subject, files) + (dry && prompt ? "\n" + prompt : ""));
         signal.throwIfAborted();
-        if (dry || !history.claim(key, Boolean(rule.run), Boolean(rule.webhook), turnWork)) continue;
+        if (dry || !history.claim(key, Boolean(rule.run), Boolean(rule.webhook), turnWork, pairWork)) continue;
         if (spawnProblem) history.spawned(key, null);
         else if (rule.run && thread.environmentId) {
           const run = rule.run;
@@ -253,7 +263,8 @@ export default function register(bb: BbPluginApi) {
       await handle(thread, "thread.failed", { failedRequest: p.requestId, error, observedAt });
     } catch { if (!signal.aborted) bb.log.warn(p.threadId + ": cannot inspect failed request"); }
   });
-  bb.events.on("interaction.pending", p => handle(p.thread, "interaction.pending", { turnId: p.interaction.turnId ?? undefined }));
+  bb.events.on("interaction.pending", p => handle(p.thread, "interaction.pending",
+    { turnId: p.interaction.turnId ?? undefined, observedAt: p.interaction.createdAt }));
 
   bb.cli.register({ name: "thread-triggers", summary: "Inspect rules, preview triggers and view delivery history",
     commands: Object.entries(usage).map(([name, args]) => ({ name, summary: args, usage: "bb thread-triggers " + args })),
