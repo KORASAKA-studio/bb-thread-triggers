@@ -41,8 +41,9 @@ test("project override can disable a global rule", () => {
 });
 test("globs normalize Windows paths and apply exclusions regardless of order", () => {
   const files = ["src\\db\\a.sql", "src/db/a.md", "docs/a.sql", ".config/test"].map(path => ({ ...file, path }));
-  assert.deepEqual(filterFiles(files, ["!**/*.md", "src/**"]), [files[0]]);
-  assert.deepEqual(filterFiles(files, ["!src/**"]), files.slice(2));
+  const compile = changed => parse({ ...spec, when: { changed } }).rules[0].when.changed;
+  assert.deepEqual(filterFiles(files, compile(["!**/*.md", "src/**"])), [files[0]]);
+  assert.deepEqual(filterFiles(files, compile(["!src/**"])), files.slice(2));
 });
 test("event arrays, project id/name, title and provider conditions", () => {
   const multi = parse({ ...spec, on: ["interaction.pending", "thread.failed"],
@@ -54,7 +55,7 @@ test("codeChanged uses filtered files and declines non-git or incomplete diffs",
   const r = { ...rule, when: { codeChanged: true } };
   assert.equal(match(r, subject, { ...diff, files: [] }).reasons.length, 1);
   assert.equal(match(r, subject, { ...diff, problem: "git not_applicable" }).reasons[0], "git not_applicable");
-  assert.equal(match({ ...r, when: { changed: ["*.css"], codeChanged: true } }, subject, diff).reasons.length, 1);
+  assert.equal(match(parse({ ...spec, when: { changed: ["*.css"], codeChanged: true } }).rules[0], subject, diff).reasons.length, 1);
   assert.deepEqual(match(r, subject, diff).reasons, []);
 });
 test("skipIfSameModel compares both provider and model", () => {
@@ -80,4 +81,27 @@ test("fingerprints are order-independent, revision-sensitive and turn-scoped wit
   assert.equal(fingerprint([file, other], "A"), fingerprint([other, file], "B"));
   assert.notEqual(fingerprint([file], "A"), fingerprint([{ ...file, revision: "two" }], "A"));
   assert.notEqual(fingerprint([], "A"), fingerprint([], "B"));
+});
+
+test("authenticated webhooks validate HTTPS or exact loopback destinations", () => {
+  const validate = (url, auth = true) => parse({ name: "hook", on: "thread.failed",
+    webhook: { url, ...(auth ? { secretSetting: "webhookSecret" } : {}) } });
+  for (const host of ["example.org", "localhost.example.org", "localhost@untrusted.example", "127.0.0.2"]) {
+    assert.match(validate("http://" + host).errors[0], /secretSetting requires HTTPS/);
+  }
+  for (const host of ["localhost", "127.0.0.1", "[::1]"]) assert.deepEqual(validate("http://" + host + ":8090").errors, []);
+  assert.deepEqual(validate("https://example.org").errors, []);
+  assert.deepEqual(validate("http://example.org", false).errors, []);
+  assert.ok(validate("invalid").errors.length);
+});
+test("invalid globs fail during load and leave valid siblings available", () => {
+  for (const pattern of ["!", "", "[invalid"]) {
+    const result = parse({ ...spec, name: "broken", when: { changed: [pattern] } }, spec);
+    assert.deepEqual(result.rules.map(r => r.name), ["review"]);
+    assert.ok(result.errors[0].includes("Invalid changed glob " + JSON.stringify(pattern)));
+  }
+});
+test("local install instructions install locked dependencies first", () => {
+  const doc = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  assert.match(doc.split("## First rule")[0], /npm ci\r?\nbb plugin install E:\\Apps\\bb-thread-triggers --yes/);
 });

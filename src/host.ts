@@ -15,7 +15,9 @@ export async function readText(bb: BbPluginApi, hostId: string, path: string, si
 export async function loadRules(bb: BbPluginApi, globalPath: string, signal: AbortSignal, projectId?: string, environmentId?: string | null) {
   const project = projectId ? await bb.sdk.projects.get({ projectId, signal }) : undefined;
   const env = environmentId ? await bb.sdk.environments.get({ environmentId, signal }) : undefined;
-  const source = project?.sources.find(s => s.hostId === env?.hostId && s.isDefault)
+  const source = project?.sources.find(s => s.hostId === env?.hostId && env?.path &&
+      pathApi(env.path).relative(env.path, s.path) === "")
+    ?? project?.sources.find(s => s.hostId === env?.hostId && s.isDefault)
     ?? project?.sources.find(s => s.hostId === env?.hostId)
     ?? project?.sources.find(s => s.isDefault) ?? project?.sources[0];
   const globalHost = env?.hostId ?? source?.hostId ?? (await bb.sdk.system.config({ signal })).primaryHostId;

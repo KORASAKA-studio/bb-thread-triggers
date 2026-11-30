@@ -7,7 +7,7 @@ import { loadRules, pathApi, readDiff, readText } from "./src/host.ts";
 import { createHistory } from "./src/history.ts";
 
 type Thread = PluginThreadEventPayloads["thread.idle"]["thread"];
-type Details = { output?: string | null; error?: string | null; turnId?: string };
+type Details = { output?: string | null; error?: string | null; turnId?: string; failedRequest?: string };
 const usage = {
   rules: "rules [--project <id>] [--json]", validate: "validate [--project <id>]",
   check: "check <threadId> [--event thread.idle]", history: "history [--limit N] [--json]",
@@ -22,12 +22,52 @@ export default function register(bb: BbPluginApi) {
     webhookSecret: { type: "string", label: "Webhook bearer token", secret: true },
   });
   const history = createHistory(bb);
+  const capturing = new Map<string, Promise<void>>();
+  const unboundStarts = new Map<string, string>();
+
+  async function latestRequest(threadId: string, signal: AbortSignal) {
+    const [row] = await bb.sdk.threads.events.list({ threadId, signal, types: ["client/turn/requested"], order: "desc", limit: "1" });
+    return row?.type === "client/turn/requested" ? row.data.requestId : undefined;
+  }
+
+  async function snapshot(thread: Thread) {
+    const { id: threadId, environmentId } = thread;
+    if (!environmentId || isOwnChild(bb.pluginId, thread.originPluginId)) return;
+    const metadata = await bb.sdk.threads.getPluginMetadata({ threadId, signal });
+    if (isOwnChild(bb.pluginId, thread.originPluginId, metadata)) return;
+    const request = await latestRequest(threadId, signal);
+    const identity = request ?? "active:" + thread.updatedAt;
+    if (!request) unboundStarts.set(threadId, identity);
+    const config = await settings.get();
+    const loaded = await loadRules(bb, config.globalRulesPath, signal, thread.projectId, environmentId);
+    const bases = new Set(loaded.rules.filter(r => r.enabled && r.on.includes("thread.idle") && r.when.codeChanged)
+      .map(r => r.when.base));
+    await Promise.all([...bases].map(async base => {
+      const diff = await readDiff(bb, environmentId, signal, base);
+      signal.throwIfAborted();
+      if (!diff.problem) history.snapshot(threadId, environmentId, identity, base ?? "", fingerprint(diff.files, ""));
+    }));
+  }
+
+  bb.events.on("thread.active", ({ thread }) => {
+    if (signal.aborted) return;
+    unboundStarts.delete(thread.id);
+    const work = snapshot(thread).catch(() => {
+      if (!signal.aborted) bb.log.warn(thread.id + ": turn-start snapshot unavailable");
+    }).finally(() => {
+      if (capturing.get(thread.id) === work) capturing.delete(thread.id);
+    });
+    capturing.set(thread.id, work);
+    return work;
+  });
 
   async function evaluate(thread: Thread, event: EventName, details: Details, dry: boolean, signal: AbortSignal) {
     const threadId = thread.id;
     const messages: string[] = [];
     let owned = isOwnChild(bb.pluginId, thread.originPluginId);
-    if (!owned) owned = isOwnChild(bb.pluginId, thread.originPluginId, await bb.sdk.threads.getPluginMetadata({ threadId }));
+    if (event === "thread.idle") await capturing.get(threadId);
+    signal.throwIfAborted();
+    if (!owned) owned = isOwnChild(bb.pluginId, thread.originPluginId, await bb.sdk.threads.getPluginMetadata({ threadId, signal }));
     if (owned && !dry) return messages;
     const config = await settings.get();
     const loaded = await loadRules(bb, config.globalRulesPath, signal, thread.projectId, thread.environmentId);
@@ -35,18 +75,19 @@ export default function register(bb: BbPluginApi) {
     if (!loaded.rules.length) return messages;
     const args = { threadId, signal };
     const [options, output] = await Promise.all([
-      bb.sdk.threads.defaultExecutionOptions(args),
-      details.output ?? bb.sdk.threads.output(args).then(r => r.output ?? ""),
+      bb.sdk.threads.defaultExecutionOptions(args).catch(() => null),
+      details.output ?? bb.sdk.threads.output(args).then(r => r.output ?? "").catch(() => ""),
     ]);
     const subject = { projectId: thread.projectId, projectName: loaded.project?.name ?? "",
       title: thread.title ?? thread.titleFallback ?? "", provider: thread.providerId,
       model: options?.model ?? "", parentThreadId: thread.parentThreadId, ownChild: owned, event };
     const diffs = new Map<string, Diff>();
     let turn = details.turnId;
+    let request: Promise<string | undefined> | undefined;
     let error = details.error;
-    if (dry && event === "thread.failed") {
-      const [row] = await bb.sdk.threads.events.list({ ...args, order: "desc", limit: "1", types: ["system/error"] });
-      if (row?.type === "system/error") error = row.data.message;
+    if ((dry || details.failedRequest) && event === "thread.failed") {
+      const [row] = await bb.sdk.threads.events.list({ ...args, order: "desc", limit: "1", types: ["system/error", "client/turn/rejected"] }).catch(() => []);
+      if (row?.type === "system/error" || (row?.type === "client/turn/rejected" && (!details.failedRequest || row.data.requestId === details.failedRequest))) error = row.data.message;
     }
     for (const rule of loaded.rules) {
       signal.throwIfAborted();
@@ -58,13 +99,38 @@ export default function register(bb: BbPluginApi) {
           diffs.set(base, diff);
         }
         const { files, reasons } = match(rule, subject, diff);
+        // thread.failed carries the failure text. Only turn.failed carries the
+        // request identity needed for live delivery when the diff is empty.
+        if (!dry && event === "thread.failed") {
+          if (diff.files.length && details.failedRequest) continue;
+          if (!diff.files.length && !details.failedRequest) continue;
+        }
+        if (!subject.model && rule.run?.skipIfSameModel) {
+          const note = rule.name + ": parent model unknown; treating it as different for skipIfSameModel";
+          messages.push(note);
+          if (!dry) bb.log.info(note);
+        }
+        if (event === "thread.idle" && rule.when.codeChanged && !diff.problem && thread.environmentId) {
+          request ??= latestRequest(threadId, signal).catch(() => undefined);
+          const identity = unboundStarts.get(threadId) ?? await request;
+          signal.throwIfAborted();
+          const baseline = identity && history.baseline(threadId, thread.environmentId, identity, base);
+          if (baseline === fingerprint(diff.files, "")) reasons.push("diff unchanged since turn-start snapshot");
+          else if (dry) messages.push(rule.name + (baseline ? ": diff changed since turn-start snapshot" :
+            ": no turn-start snapshot; using current diff"));
+        }
         if (rule.run && !rule.webhook && !thread.environmentId) reasons.push("no environment to reuse");
-        if (!reasons.length && !files.length && !turn) {
+        if (!reasons.length && !files.length && event === "thread.failed") {
+          const id = details.failedRequest ?? await latestRequest(threadId, signal);
+          if (id) turn = "request:" + id;
+          else reasons.push("no failed request identity for dedupe");
+        } else if (!reasons.length && !files.length && !turn) {
           const [row] = await bb.sdk.threads.events.list({ ...args, types: ["turn/started", "turn/completed"], order: "desc", limit: "1" });
           if (row?.scope.kind === "turn") turn = row.scope.turnId;
           else reasons.push("no turn identity for dedupe");
         }
         const key = [rule.name, threadId, fingerprint(diff.files, turn ?? "")];
+        signal.throwIfAborted();
         if (!reasons.length && history.seen(key)) reasons.push("already fired for this fingerprint");
         if (reasons.length) {
           const message = rule.name + ": skipped — " + reasons.join(", ");
@@ -81,9 +147,19 @@ export default function register(bb: BbPluginApi) {
         };
         let prompt = "";
         let spawnProblem = "";
+        let sectionId = thread.sectionId;
         if (rule.run) {
           if (!thread.environmentId) spawnProblem = "no environment to reuse";
           else {
+            if (rule.run.section) {
+              const target = rule.run.section;
+              const sections = await bb.sdk.threadSections.list({ signal }).catch(() => []);
+              const byId = sections.find(s => s.id === target);
+              const byName = sections.filter(s => s.name === target);
+              const section = byId ?? (byName.length === 1 ? byName[0] : undefined);
+              if (section) sectionId = section.id;
+              else spawnProblem = "cannot resolve sidebar section " + target;
+            }
             try {
               let template = rule.run.prompt;
               if (template === undefined) {
@@ -111,9 +187,14 @@ export default function register(bb: BbPluginApi) {
               prompt, title: render(run.title ?? "{{rule.name}}: {{thread.title}}", vars),
               environment: { type: "reuse", environmentId: thread.environmentId },
               providerId: run.provider, model: run.model, reasoningLevel: run.reasoning, permissionMode: run.permissionMode,
-              visibility: "visible", parentNotifications: "off", pluginMetadata: { threadTriggers: true, rule: rule.name } });
+              visibility: "visible", sectionId, parentNotifications: "off", pluginMetadata: { threadTriggers: true, rule: rule.name } });
+            if (signal.aborted) return messages;
             history.spawned(key, child.id);
-          } catch { history.spawned(key, null); bb.log.warn(rule.name + ": child spawn failed"); }
+          } catch {
+            if (signal.aborted) return messages;
+            history.spawned(key, null);
+            bb.log.warn(rule.name + ": child spawn failed");
+          }
         }
         if (rule.webhook && !signal.aborted) {
           let status: string;
@@ -128,6 +209,7 @@ export default function register(bb: BbPluginApi) {
             status = String(response.status);
             await response.body?.cancel();
           } catch { status = "failed"; }
+          if (signal.aborted) return messages;
           history.delivered(key, status);
           if (!/^2\d\d$/.test(status)) bb.log.warn(rule.name + ": webhook " + status);
         }
@@ -146,6 +228,13 @@ export default function register(bb: BbPluginApi) {
   }
   bb.events.on("thread.idle", p => handle(p.thread, "thread.idle", { output: p.lastAssistantText }));
   bb.events.on("thread.failed", p => handle(p.thread, "thread.failed", { error: p.error }));
+  bb.events.on("turn.failed", async p => {
+    if (signal.aborted) return;
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: p.threadId, signal });
+      await handle(thread, "thread.failed", { failedRequest: p.requestId });
+    } catch { if (!signal.aborted) bb.log.warn(p.threadId + ": cannot inspect failed request"); }
+  });
   bb.events.on("interaction.pending", p => handle(p.thread, "interaction.pending", { turnId: p.interaction.turnId ?? undefined }));
 
   bb.cli.register({ name: "thread-triggers", summary: "Inspect rules, preview triggers and view delivery history",

@@ -7,6 +7,7 @@ Thread Triggers by Korasaka starts a visible child thread, sends a webhook, or d
 From the local checkout on Windows, run:
 
 ```powershell
+npm ci
 bb plugin install E:\Apps\bb-thread-triggers --yes
 ```
 
@@ -48,7 +49,7 @@ For the full example, copy the example rules file and its adjacent `skills/` dir
 
 ## Rule files
 
-The plugin reads `globalRulesPath` from plugin settings. The default is `~/.bb/thread-triggers.yml`, with `~` resolved on the environment host. Use an absolute path or a home-relative path. The project file is the first existing `.bb/thread-triggers.yml`, `.yaml` or `.json` (same basename, in that order). Project lookups prefer a registered source on the environment's host and fall back to the default project source. Prompts and rules use UTF-8.
+The plugin reads `globalRulesPath` from plugin settings. The default is `~/.bb/thread-triggers.yml`, with `~` resolved on the environment host. Use an absolute path or a home-relative path. The project file is the first existing `.bb/thread-triggers.yml`, `.yaml` or `.json` (same basename, in that order). Project lookups first match the environment's host and directory to a registered source. Otherwise they prefer a source on that host, then the default project source. Prompts and rules use UTF-8.
 
 Both scopes apply. A valid project rule replaces the entire global rule with the same name. To opt out locally, override the global rule with a valid disabled rule. Each file must contain `version: 1` and a `rules` array. A malformed document produces a file error. A malformed rule produces a diagnostic with its source and position while other valid rules remain effective. Within a file, the first valid occurrence of a name wins.
 
@@ -62,19 +63,20 @@ Both scopes apply. A valid project rule replaces the entire global rule with the
 | `when.projects` | List of project IDs or names. An exact match with any entry passes. |
 | `when.title` | JavaScript regular expression string for the parent title, including its fallback title. |
 | `when.providers` | List of allowed parent provider IDs. |
-| `when.changed` | List of picomatch globs over repository-relative paths. At least one file must match an inclusion and survive every exclusion (`!pattern`). With exclusions alone, inclusion defaults to all files. Use slash-separated patterns. Dotfiles participate. |
-| `when.codeChanged` | True requires a nonempty file list after filtering. |
+| `when.changed` | List of picomatch globs over repository-relative paths. At least one file must match an inclusion and survive every exclusion (`!pattern`). With exclusions alone, inclusion defaults to all files. Use slash-separated patterns. Dotfiles participate. The loader compiles each pattern and reports invalid or empty patterns, including a bare `!`. |
+| `when.codeChanged` | True requires a nonempty file list after filtering. On idle, an available turn-start snapshot must also differ from the current diff. |
 | `when.base` | Merge-base branch override. Defaults to the workspace's default branch from the Git plugin. |
 | `run` | Child thread action. Specify this, `webhook`, or both. |
 | `run.title` | Title template. Default is `{{rule.name}}: {{thread.title}}`. |
 | `run.prompt` | Inline prompt template. Supply exactly one of `prompt` and `promptFile`. |
 | `run.promptFile` | Prompt template file, absolute or relative to the directory of the defining rule file. |
 | `run.provider`, `run.model` | Required provider ID and model ID for the child. |
+| `run.section` | Optional sidebar section ID or exact name. By default the child inherits the parent's section, including an unsectioned parent. IDs take precedence. An unknown or ambiguous name skips the child and leaves any webhook eligible. |
 | `run.reasoning` | Optional provider-supported reasoning level, such as `medium`. |
 | `run.permissionMode` | Optional bb mode, one of `auto`, `accept-edits` or `full`. Omitted options use bb defaults. |
-| `run.skipIfSameModel` | Defaults to false. True skips the whole rule when both provider and model match the parent's execution options. |
+| `run.skipIfSameModel` | Defaults to false. True skips the whole rule when both provider and model match the parent's execution options. An unavailable model counts as different. The log and dry run explain that decision. |
 | `webhook.url` | HTTP(S) endpoint for a JSON POST with the template variables as flat string fields. |
-| `webhook.secretSetting` | Optional. Set to `webhookSecret` to send the plugin secret setting as a Bearer token. A missing requested token fails delivery. |
+| `webhook.secretSetting` | Optional. Set to `webhookSecret` to send the plugin secret setting as a Bearer token. Requires HTTPS, with HTTP allowed only for localhost, 127.0.0.1 or [::1]. Validation rejects insecure destinations. A missing requested token fails delivery. |
 
 A webhook-only failure rule fits in a few lines:
 
@@ -102,7 +104,7 @@ Use `{{name}}` in prompts and titles. Spaces inside the braces are optional. Unk
 | `changedCount` | Number of matching files. |
 | `diffStat` | Git's short summary for the full comparison. |
 | `baseRef` | Resolved merge-base reference or selected branch. |
-| `outputTail` | Last 4,000 UTF-16 code units of the parent's last assistant output. |
+| `outputTail` | Last 4,000 UTF-16 code units of the parent's last assistant output, empty if the output read fails. |
 | `error` | Failure message for `thread.failed`, empty when unavailable. |
 
 When a prompt uses neither `changedFiles` nor `outputTail`, a footer supplies the parent ID and up to 20 matching paths. Use `{{changedFiles}}` explicitly for the complete list.
@@ -121,8 +123,9 @@ Without `--project`, rules and validate use the CLI's project context when avail
 ## Delivery and limitations
 
 - Git's `all` comparison includes committed branch changes since the merge base, uncommitted changes and untracked files. It describes the shared environment at evaluation time. Other threads can change that environment.
+- On `thread.active`, SQLite records the full diff fingerprint for each configured idle `codeChanged` base. On idle, an unchanged snapshot skips the rule even if the checkout already contained edits. The rule still requires matching files in the current diff. Edits by another thread during the same turn can change the fingerprint. A missing snapshot (for example, installation mid-turn) falls back to the current diff. The `check` command reports the comparison or fallback.
 - Git-dependent filters skip non-Git environments, unavailable comparisons and truncated file lists. The log and dry run explain the skip. Rules without those filters can act with empty diff context.
-- SQLite reserves each combination of rule name, parent ID and fingerprint before dispatch. The SHA-256 fingerprint covers the sorted paths and revisions of the full diff. Without a diff, the plugin uses the interaction turn ID or the latest recorded turn. If no turn identity is available it skips the action.
+- SQLite reserves each combination of rule name, parent ID and fingerprint before dispatch. The SHA-256 fingerprint covers the sorted paths and revisions of the full diff. Without a diff, failures use the failed request ID from the `turn.failed` event, including requests rejected before a provider turn starts. Other events use the interaction turn ID or latest recorded turn. If no turn identity is available it skips the action.
 - A claim covers both actions and all subscribed event types. A later edit can produce another review. Repeated events, failed deliveries and process restarts preserve the claim. An interrupted dispatch may leave a pending history entry. There is no automatic retry. A webhook times out after ten seconds and redirects are never followed.
 - Model IDs, reasoning levels and permissions depend on the selected provider. A child requires a reusable parent environment. A dry run previews the current state and cannot reconstruct a historical diff.
 

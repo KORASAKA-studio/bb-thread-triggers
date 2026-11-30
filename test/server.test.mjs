@@ -4,9 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import register from "../server.ts";
 
-function fixture(t) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+function fixture(t, db = new DatabaseSync(":memory:")) {
+  t.after(() => { if (db.isOpen) db.close(); });
   const events = {}, children = [], logs = [], calls = [], requests = [];
   const state = { rev: "1", turn: "t1", git: true, files: true, marked: false, token: randomUUID() };
   const rule = { name: "review", on: ["thread.idle", "thread.failed", "interaction.pending"],
@@ -31,10 +30,15 @@ function fixture(t) {
       assert.equal(schema.webhookSecret.secret, true);
       return { get: async () => ({ globalRulesPath: "~/.bb/thread-triggers.yml", webhookSecret: state.token }) };
     } },
-    storage: { database: () => db, migrate: (_, statements) => statements.forEach(s => db.exec(s)) },
+    storage: { database: () => db, migrate: (_, statements) => {
+      const { user_version: index } = db.prepare("PRAGMA user_version").get();
+      for (const sql of statements.slice(index)) db.exec(sql);
+      db.exec("PRAGMA user_version = " + statements.length);
+    } },
     events: { on: (name, fn) => { events[name] = fn; } },
     log: { warn: msg => logs.push(msg), info: msg => logs.push(msg) },
     sdk: {
+      threadSections: { list: async () => [{ id: "sec_review", name: "Review" }] },
       projects: { get: async () => ({ name: "project", sources: [{ type: "local_path", path: root, hostId: "windows" }] }) },
       environments: { get: async () => ({ hostId: "windows" }) },
       hosts: { directory: async () => ({ directory: "C:\\home" }),
@@ -55,12 +59,16 @@ function fixture(t) {
       } },
       threads: { get: async () => thread, getPluginMetadata: async () => ({ threadTriggers: state.marked }),
         defaultExecutionOptions: async () => ({ model: "author" }), output: async () => ({ output: "last reply" }),
-        events: { list: async () => [{ scope: { kind: "turn", turnId: state.turn } }] },
+        events: { list: async ({ types }) => types.includes("client/turn/requested")
+          ? [{ type: "client/turn/requested", data: { requestId: state.turn } }]
+          : [{ scope: { kind: "turn", turnId: state.turn } }] },
         spawn: async args => { children.push(args); return { id: "child" + children.length }; } },
     },
   };
   register(bb);
-  return { state, rule, thread, calls, requests, children, logs, dispose,
+  return { state, rule, thread, calls, requests, children, logs, dispose, sdk: bb.sdk, db,
+    active: () => events["thread.active"]({ thread }),
+    failedRequest: id => events["turn.failed"]({ threadId: thread.id, requestId: id, turnId: null }),
     idle: () => events["thread.idle"]({ thread, lastAssistantText: "z".repeat(4100) }),
     fail: () => events["thread.failed"]({ thread, error: "failed test" }),
     pending: () => events["interaction.pending"]({ thread, interaction: { turnId: state.turn } }),
@@ -165,4 +173,123 @@ test("idle events with empty diff use the recorded turn for dedupe", async t => 
   f.state.turn = "next";
   await f.idle();
   assert.equal(f.children.length, 2);
+});
+
+test("failed requests before a provider turn each deliver once, regardless of older turns", async t => {
+  const f = fixture(t);
+  f.state.files = false;
+  delete f.rule.run;
+  delete f.rule.when;
+  const typesSeen = [];
+  f.sdk.threads.events.list = async ({ types }) => {
+    typesSeen.push(...types);
+    if (types.includes("client/turn/requested")) return [{ type: "client/turn/requested", data: { requestId: "second" } }];
+    if (types.includes("client/turn/rejected")) return [{ type: "client/turn/rejected", data: { requestId: "second", message: "provider rejected" } }];
+    return [{ scope: { kind: "turn", turnId: "older" } }];
+  };
+  await f.fail();
+  await f.failedRequest("first");
+  await Promise.all([f.failedRequest("second"), f.failedRequest("second"), f.fail()]);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].error, "provider rejected");
+  assert.match((await f.cli("check", "parent", "--event", "thread.failed")).stdout, /already fired/);
+  assert.ok(!typesSeen.includes("turn/started"));
+});
+test("output and model reads fail independently and preserve dispatch", async t => {
+  const f = fixture(t);
+  f.rule.run.skipIfSameModel = true;
+  f.sdk.threads.output = async () => { throw Error(); };
+  await f.fail();
+  assert.equal(f.requests[0].outputTail, "");
+  assert.equal(f.requests[0]["thread.model"], "author");
+  f.state.rev = "2";
+  f.sdk.threads.output = async () => ({ output: "available" });
+  f.sdk.threads.defaultExecutionOptions = async () => { throw Error(); };
+  const check = await f.cli("check", "parent");
+  assert.match(check.stdout, /model unknown.*treating it as different/);
+  await f.fail();
+  assert.equal(f.requests[1].outputTail, "available");
+  assert.equal(f.requests[1]["thread.model"], "");
+  assert.match(f.logs.join(" "), /parent model unknown/);
+});
+test("exact environment path wins over the default source on the same host", async t => {
+  const f = fixture(t);
+  f.sdk.projects.get = async () => ({ name: "p", sources: [
+    { path: "C:\\wrong", hostId: "windows", isDefault: true },
+    { path: "C:\\repo", hostId: "windows" },
+  ] });
+  f.sdk.environments.get = async () => ({ hostId: "windows", path: "c:/Repo/" });
+  await f.idle();
+  assert.equal(f.children.length, 1);
+});
+for (const action of ["spawn", "webhook"]) {
+  test("disposal during " + action + " leaves the history claim pending", async t => {
+    const f = fixture(t);
+    let readSignal;
+    f.sdk.threads.getPluginMetadata = async ({ signal }) => { readSignal = signal; return {}; };
+    if (action === "spawn") f.sdk.threads.spawn = async () => { f.dispose(); return { id: "late" }; };
+    else t.mock.method(globalThis, "fetch", async () => { f.dispose(); throw Error("aborted"); });
+    await f.idle();
+    assert.equal(readSignal.aborted, true);
+    const row = f.db.prepare("SELECT * FROM triggers").get();
+    assert.equal(row.webhookStatus, "pending");
+    assert.equal(row.spawnStatus, action === "spawn" ? "pending" : "created");
+  });
+}
+test("children inherit the parent section and support explicit section name or ID", async t => {
+  const f = fixture(t);
+  f.thread.sectionId = "sec_parent";
+  await f.idle();
+  assert.equal(f.children[0].sectionId, "sec_parent");
+  for (const section of ["Review", "sec_review"]) {
+    f.state.rev = section;
+    f.rule.run.section = section;
+    await f.idle();
+    assert.equal(f.children.at(-1).sectionId, "sec_review");
+  }
+  f.state.rev = "missing";
+  f.rule.run.section = "Missing";
+  assert.match((await f.cli("check", "parent")).stdout, /cannot resolve sidebar section/);
+  await f.idle();
+  assert.equal(f.children.length, 3);
+  assert.equal(f.requests.length, 4);
+});
+test("dirty turn-start snapshot survives restart and compares against the same request and base", async t => {
+  const first = fixture(t);
+  first.rule.when.base = "release";
+  await first.active();
+  first.dispose();
+  const f = fixture(t, first.db);
+  f.rule.when.base = "release";
+  assert.match((await f.cli("check", "parent")).stdout, /unchanged since turn-start snapshot/);
+  await f.idle();
+  assert.equal(f.children.length, 0);
+  f.state.rev = "edit";
+  assert.match((await f.cli("check", "parent")).stdout, /changed since turn-start snapshot/);
+  await f.idle();
+  assert.equal(f.children.length, 1);
+  f.state.turn = "missed-start";
+  f.state.rev = "next";
+  assert.match((await f.cli("check", "parent")).stdout, /no turn-start snapshot; using current diff/);
+  await f.idle();
+  assert.equal(f.children.length, 2);
+});
+test("idle waits for a concurrent active snapshot and later turns capture a new baseline", async t => {
+  const f = fixture(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.state.beforeRpc = () => { entered.resolve(); return release.promise; };
+  const active = f.active();
+  await entered.promise;
+  const idle = f.idle();
+  release.resolve();
+  await Promise.all([active, idle]);
+  assert.equal(f.children.length, 0);
+  f.state.turn = "second";
+  f.state.rev = "already-dirty";
+  await f.active();
+  await f.idle();
+  assert.equal(f.children.length, 0);
+  f.state.rev = "edited";
+  await f.idle();
+  assert.equal(f.children.length, 1);
 });

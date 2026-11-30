@@ -1,12 +1,25 @@
 import { parseDocument } from "yaml";
 import { z } from "zod";
+import picomatch from "picomatch";
 
 export const eventSchema = z.enum(["thread.idle", "thread.failed", "interaction.pending"]);
 export type EventName = z.infer<typeof eventSchema>;
 const text = z.string().min(1);
 const list = z.array(text).min(1);
+const glob = z.string().transform((pattern, ctx) => {
+  const negative = pattern.startsWith("!");
+  const body = negative ? pattern.slice(1) : pattern;
+  try {
+    if (!body.trim()) throw new Error();
+    const matches = picomatch(body, { dot: true, nonegate: true, windows: false, strictBrackets: true });
+    return { pattern, negative, matches };
+  } catch {
+    ctx.addIssue({ code: "custom", message: "Invalid changed glob " + JSON.stringify(pattern) });
+    return z.NEVER;
+  }
+});
 const when = z.strictObject({
-  projects: list.optional(), providers: list.optional(), changed: list.optional(),
+  projects: list.optional(), providers: list.optional(), changed: z.array(glob).min(1).optional(),
   codeChanged: z.boolean().optional(), base: text.optional(),
   title: text.refine(value => {
     try { new RegExp(value); return true; } catch { return false; }
@@ -14,13 +27,17 @@ const when = z.strictObject({
 });
 const run = z.strictObject({
   title: text.optional(), prompt: text.optional(), promptFile: text.optional(),
-  provider: text, model: text, reasoning: text.optional(),
+  provider: text, model: text, reasoning: text.optional(), section: text.optional(),
   permissionMode: z.enum(["auto", "full", "accept-edits"]).optional(),
   skipIfSameModel: z.boolean().default(false),
 }).refine(v => Boolean(v.prompt) !== Boolean(v.promptFile), "Specify exactly one of prompt and promptFile");
 const webhook = z.strictObject({
   url: z.url({ protocol: /^https?$/ }), secretSetting: z.literal("webhookSecret").optional(),
-});
+}).refine(value => {
+  if (!value.secretSetting || !URL.canParse(value.url)) return true;
+  const url = new URL(value.url);
+  return url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}, { path: ["url"], message: "secretSetting requires HTTPS except on localhost, 127.0.0.1 or ::1" });
 const schema = z.strictObject({
   name: text, enabled: z.boolean().default(true), topLevelOnly: z.boolean().default(true),
   on: z.union([eventSchema.transform(v => [v]), z.array(eventSchema).min(1)]),
