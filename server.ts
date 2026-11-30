@@ -134,7 +134,7 @@ export default function register(bb: BbPluginApi) {
         const scopeTurn = start?.turnId ?? pendingTurn;
         const turnWork = event !== "thread.failed" && scopeTurn ? fingerprint(diff.files, scopeTurn, "delta") : null;
         const pairWork = cycle && rule.on.includes("interaction.pending") && rule.on.includes("thread.idle") &&
-          (!cycle.turn || !scopeTurn || cycle.turn === scopeTurn) && (!start || cycle.pendingAt >= start.createdAt)
+          (!cycle.turn || !turn || cycle.turn === turn) && (!start || cycle.pendingAt >= start.createdAt)
           ? fingerprint(diff.files, cycle.token, "delta") : null;
         signal.throwIfAborted();
         if (!reasons.length && history.seen(key, turnWork, pairWork, dry)) reasons.push("already fired for this fingerprint");

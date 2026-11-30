@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Deliver idle actions when a clean checkout's resolved turn ID differs from the pending turn saved before a restart.
 - Correlate a pending interaction with the next idle evaluation by full diff when either turn ID is unavailable. Repeated notifications share one delivery, and the correlation expires across turns so a later restoration can trigger again.
 
 - Correlate completed top-level turns with their own start events. Baseline-mode claims use the turn ID and per-path delta for both pending and idle notifications.

@@ -469,6 +469,25 @@ test("fallback pending and correlated idle share one claim within the provider t
   assert.match(f.logs.join(" "), /pre-turn baseline/);
 });
 
+test("idle on a clean checkout delivers after restart when pending belonged to an earlier turn", async t => {
+  const first = fixture(t);
+  delete first.rule.when;
+  first.state.files = false;
+  first.state.turn = "t1";
+  await first.pending();
+  assert.equal(first.children.length, 1);
+  assert.equal(first.requests.length, 1);
+  first.dispose();
+
+  const restarted = fixture(t, first.db);
+  delete restarted.rule.when;
+  restarted.state.files = false;
+  restarted.state.turn = "t2";
+  await restarted.idle();
+  assert.equal(restarted.children.length, 1);
+  assert.equal(restarted.requests.length, 1);
+});
+
 test("pending without a turn ID and correlated idle deliver once, including after restart", async t => {
   const tick = clock(t), first = fixture(t);
   await first.created();
