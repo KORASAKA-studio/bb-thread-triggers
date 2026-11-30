@@ -1,11 +1,8 @@
-import { randomUUID } from "node:crypto";
-import type { BbPluginApi, MessageDispatchHookContext } from "@get-bb/plugin-sdk";
-import { loadRules, readDiff } from "./host.ts";
-import type { createHistory } from "./history.ts";
-import type { FileChange } from "./match.ts";
-
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { Diff, FileChange } from "./match.ts";
+import type { Rule } from "./rules.ts";
 type PathMap = Record<string, Pick<FileChange, "revision" | "changeKind">>;
-export interface Baseline { base: string; ref: string; paths: PathMap }
+export interface Baseline { capturedAt: number; ref: string; paths: PathMap | null }
 
 function normalized(path: string) { return path.replaceAll("\\", "/"); }
 
@@ -22,68 +19,31 @@ export function turnDelta(files: FileChange[], paths: PathMap): FileChange[] {
   return delta;
 }
 
-export function registerBaseline(bb: BbPluginApi, history: ReturnType<typeof createHistory>,
-  globalPath: () => Promise<string>, lifetime: AbortSignal) {
-  const cache = new Map<string, { expires: number; bases: string[] }>();
+export function baselineBases(rules: Rule[], projectId: string, projectName: string) {
+  const applicable = rules.filter(r => r.enabled && (!r.when.projects ||
+    r.when.projects.includes(projectId) || r.when.projects.includes(projectName)));
+  if (!applicable.some(r => r.when.changed || r.when.codeChanged)) return [];
+  return [...new Set(applicable.filter(r => r.on.includes("thread.idle")).map(r => r.when.base ?? ""))];
+}
 
-  async function capture(ctx: MessageDispatchHookContext, environmentId: string, signal: AbortSignal) {
-    const { thread } = ctx;
-    const cacheKey = JSON.stringify([thread.projectId, environmentId]);
-    let entry = cache.get(cacheKey);
-    if (!entry || entry.expires <= Date.now()) {
-      const path = await globalPath();
-      signal.throwIfAborted();
-      const loaded = await loadRules(bb, path, signal, thread.projectId, environmentId);
-      signal.throwIfAborted();
-      const rules = loaded.rules.filter(r => r.enabled && (!r.when.projects ||
-        r.when.projects.some(p => p === thread.projectId || p === loaded.project?.name)));
-      const bases = rules.some(r => r.when.codeChanged || r.when.changed)
-        ? [...new Set(rules.filter(r => r.on.includes("thread.idle")).map(r => r.when.base ?? ""))] : [];
-      entry = { expires: Date.now() + 30_000, bases };
-      if (!loaded.errors.length) {
-        if (cache.size >= 128) cache.delete(cache.keys().next().value!);
-        cache.set(cacheKey, entry);
-      }
+export function captureMap(diff: Diff, capturedAt: number): Baseline {
+  const paths = diff.problem ? null : Object.fromEntries(diff.files.map(f =>
+    [normalized(f.path), { revision: f.revision, changeKind: f.changeKind }]));
+  return { paths, ref: diff.base, capturedAt };
+}
+
+export async function turnStart(bb: BbPluginApi, threadId: string, endAt: number, signal: AbortSignal) {
+  let beforeSeq: string | undefined;
+  while (!signal.aborted) {
+    const rows = await bb.sdk.threads.events.list({ threadId, signal, beforeSeq, order: "desc", limit: "50",
+      types: ["turn/started", "client/turn/requested"] });
+    for (const row of rows) {
+      if (!Number.isFinite(row.createdAt) || row.createdAt > endAt) continue;
+      if (row.type === "turn/started" && !row.data.parentToolCallId) return row;
+      if (row.type === "client/turn/requested" && row.data.target.kind !== "steer" &&
+          !(row.data.target.kind === "auto" && row.data.target.expectedTurnId)) return row;
     }
-    const result = await Promise.all(entry.bases.map(async base => {
-      const diff = await readDiff(bb, environmentId, signal, base || undefined);
-      signal.throwIfAborted();
-      if (diff.problem) return;
-      const paths = Object.fromEntries(diff.files.map(f => [normalized(f.path), { revision: f.revision, changeKind: f.changeKind }]));
-      return { base, ref: diff.base, paths };
-    }));
-    return result.filter(b => b !== undefined);
+    if (rows.length < 50) break;
+    beforeSeq = String(rows[rows.length - 1].seq);
   }
-
-  bb.experimental_hooks.on("message.dispatch", async ctx => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([lifetime, controller.signal]);
-    try {
-      const { thread } = ctx;
-      if (signal.aborted || thread.originPluginId === bb.pluginId) return { action: "proceed" };
-      const env = ctx.environment?.id ?? thread.environmentId ??
-        (ctx.environmentIntent?.kind === "environment" ? ctx.environmentIntent.environmentId : null);
-      const generation = randomUUID();
-      const request = "requestId" in ctx && typeof ctx.requestId === "string" ? ctx.requestId : null;
-      // Invalidate synchronously. Timeout, missing environment and capture failure all leave NULL.
-      const deadline = performance.now() + 2000;
-      history.beginDispatch(thread.id, env, generation, request);
-      if (env) {
-        const stopped = new Promise<undefined>(resolve => {
-          signal.addEventListener("abort", () => resolve(undefined), { once: true });
-          timer = setTimeout(() => controller.abort(), Math.max(0, deadline - performance.now()));
-        });
-        const maps = await Promise.race([stopped, capture(ctx, env, signal)]);
-        if (maps?.length && !signal.aborted && performance.now() < deadline)
-          history.saveBaseline(thread.id, generation, maps);
-      }
-    } catch {
-      if (!lifetime.aborted) bb.log.warn("Could not capture dispatch baseline");
-    } finally {
-      clearTimeout(timer);
-      controller.abort();
-    }
-    return { action: "proceed" };
-  });
 }

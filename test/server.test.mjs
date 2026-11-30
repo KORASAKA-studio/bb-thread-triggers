@@ -16,7 +16,7 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   const root = "C:\\repo";
   const data = new Map([["C:\\home\\.bb\\thread-triggers.yml", global],
     [root + "\\.bb\\thread-triggers.json", project], [root + "\\.bb\\skills\\test.md", "{{event}} {{outputTail}} {{error}} {{changedFiles}}"]]);
-  const thread = { id: "parent", projectId: "p", environmentId: "env", title: "fix", providerId: "codex", parentThreadId: null, originPluginId: null };
+  const thread = { id: "parent", createdAt: Date.now(), projectId: "p", environmentId: "env", title: "fix", providerId: "codex", parentThreadId: null, originPluginId: null };
   let cli, dispose;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(url, rule.webhook.url);
@@ -35,7 +35,6 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
       for (const sql of statements.slice(index)) db.exec(sql);
       db.exec("PRAGMA user_version = " + statements.length);
     } },
-    experimental_hooks: { on: (name, fn) => { events[name] = fn; } },
     events: { on: (name, fn) => { events[name] = fn; } },
     log: { warn: msg => logs.push(msg), info: msg => logs.push(msg) },
     sdk: {
@@ -68,7 +67,7 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   };
   register(bb);
   return { state, rule, thread, calls, requests, children, logs, dispose, sdk: bb.sdk, db,
-    dispatch: (context = {}) => events["message.dispatch"]({ thread, ...context }),
+    created: () => events["thread.created"]({ thread }),
     events,
     failedRequest: (requestId, details = {}) => events["turn.failed"]({ threadId: thread.id, requestId, turnId: null, ...details }),
     idle: () => events["thread.idle"]({ thread, lastAssistantText: "z".repeat(4100) }),
@@ -193,10 +192,26 @@ test("failed requests before a provider turn each deliver once, regardless of ol
   await f.failedRequest("first");
   await Promise.all([f.failedRequest("second"), f.failedRequest("second")]);
   assert.equal(f.requests.length, 2);
-  assert.equal(f.requests[1].error, "");
+  assert.equal(f.requests[0].error, "");
+  assert.equal(f.requests[1].error, "provider rejected");
   assert.match((await f.cli("check", "parent", "--event", "thread.failed")).stdout, /already fired/);
   assert.ok(!typesSeen.includes("turn/started"));
 });
+test("pre-turn rejection lookup pages past newer failures and matches only the request ID", async t => {
+  const f = fixture(t);
+  const cursors = [];
+  f.sdk.threads.events.list = async ({ types, beforeSeq }) => {
+    assert.deepEqual(types, ["client/turn/rejected"]);
+    cursors.push(beforeSeq);
+    const rows = beforeSeq ? [1] : Array.from({ length: 50 }, (_, i) => 51 - i);
+    return rows.map(seq => ({ seq, type: "client/turn/rejected",
+      data: { requestId: String(seq), message: "rejection " + seq } }));
+  };
+  await f.failedRequest("1", { errorInfo: null });
+  assert.deepEqual(cursors, [undefined, "2"]);
+  assert.equal(f.requests[0].error, "rejection 1");
+});
+
 test("output and model reads fail independently and preserve dispatch", async t => {
   const f = fixture(t);
   f.rule.run.skipIfSameModel = true;
@@ -261,95 +276,110 @@ function file(path, revision = "1", changeKind = "modified") {
   return { path, revision, changeKind, additions: 1, deletions: 0 };
 }
 
-test("persisted per-path baseline limits globs and prompts to dispatch edits", async t => {
+function clock(t) {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  return n => { now = n; };
+}
+function started(f, seq, createdAt, type = "turn/started") {
+  f.sdk.threads.events.list = async () => [{ type, seq, createdAt, scope: { kind: "turn", turnId: "t" + seq },
+    data: type === "client/turn/requested" ? { target: { kind: "new-turn" }, requestId: "r" + seq } : {} }];
+}
+
+test("creation is asynchronous and registers no admission hook or Git capture for an unrelated project", async t => {
+  const f = fixture(t);
+  assert.equal(f.events["message.dispatch"], undefined);
+  f.rule.when = {};
+  await f.created();
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM lifecycle_baselines").get().n, 0);
+});
+
+test("timely creation baseline survives restart and idle rolls forward even when a rule skips", async t => {
+  const tick = clock(t);
   const first = fixture(t);
-  first.rule.when = { changed: ["**/*.sql"] };
-  first.state.paths = [file("old.sql"), file("restore.sql"), file("kind.sql"), file("__proto__")];
-  assert.deepEqual(await first.dispatch(), { action: "proceed" });
+  first.state.paths = [file("old.sql"), file("restored.sql"), file("kind.sql")];
+  await first.created();
   first.dispose();
   const f = fixture(t, first.db);
   f.rule.when = { changed: ["**/*.sql"] };
+  started(f, 1, 110);
+  tick(120);
   f.state.paths = [...first.state.paths, file("new.ts")];
   await f.idle();
   assert.equal(f.children.length, 0);
-  f.state.paths = [file("old.sql"), file("kind.sql", "1", "added"), file("new.sql"), file("__proto__")];
+  assert.match(f.logs.join(" "), /pre-turn baseline/);
+  started(f, 2, 130, "client/turn/requested");
+  tick(140);
+  f.state.paths = [file("old.sql"), file("kind.sql", "1", "added"), file("new.sql"), file("new.ts")];
   await f.idle();
-  const paths = f.requests[0].changedFiles;
-  assert.match(paths, /restore\.sql \(\+0 -0\)/);
-  assert.match(paths, /kind\.sql/);
-  assert.match(paths, /new\.sql/);
-  assert.doesNotMatch(paths, /old\.sql|__proto__/);
+  assert.match(f.requests[0].changedFiles, /restored.sql/);
+  assert.match(f.requests[0].changedFiles, /kind.sql/);
+  assert.match(f.requests[0].changedFiles, /new.sql/);
+  assert.doesNotMatch(f.requests[0].changedFiles, /old.sql|new.ts/);
+  assert.match((await f.cli("check", "parent")).stdout, /pre-turn baseline/);
   await f.idle();
   assert.equal(f.children.length, 1);
 });
 
-test("idle freezes its baseline before the next dispatch can replace it", async t => {
+test("a creation capture completing at or after turn start falls back, including on check", async t => {
+  const tick = clock(t);
   const f = fixture(t);
-  await f.dispatch();
-  f.state.rev = "2";
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  f.sdk.threads.getPluginMetadata = async () => { entered.resolve(); await release.promise; return {}; };
-  const idle = f.idle();
+  f.state.beforeRpc = () => { entered.resolve(); return release.promise; };
+  const capture = f.created();
   await entered.promise;
-  await f.dispatch();
+  tick(120);
   release.resolve();
-  await idle;
+  await capture;
+  for (const start of [115, 120]) {
+    started(f, 1, start);
+    assert.match((await f.cli("check", "parent")).stdout, /captured too late; using full current diff/);
+  }
+  tick(130);
+  await f.idle();
   assert.equal(f.children.length, 1);
-  assert.match((await f.cli("check", "parent")).stdout, /dispatch delta contains 0/);
+  assert.match(f.logs.join(" "), /captured too late/);
 });
 
-test("late completion of an older dispatch cannot overwrite the newest baseline", async t => {
+test("missing baseline and unknown start both explain full diff mode", async t => {
+  const tick = clock(t);
   const f = fixture(t);
-  f.rule.when.base = "main";
-  const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const rpc = f.sdk.plugins.callRpc;
-  let first = true;
-  f.sdk.plugins.callRpc = async args => {
-    const result = await rpc(args);
-    if (first) { first = false; entered.resolve(); await release.promise; }
-    return result;
-  };
-  const earlier = f.dispatch({ requestId: "older" });
-  await entered.promise;
-  f.state.rev = "2";
-  await f.dispatch({ requestId: "newer" });
-  release.resolve();
-  await earlier;
-  assert.equal(f.db.prepare("SELECT request FROM dispatch_baselines").get().request, "newer");
+  tick(120);
+  started(f, 1, 110);
+  assert.match((await f.cli("check", "parent")).stdout, /no usable baseline; using full current diff/);
+  f.sdk.threads.events.list = async () => [];
   await f.idle();
+  assert.match(f.logs.join(" "), /turn start unavailable; using full current diff/);
+  assert.equal(f.children.length, 1);
+});
+
+test("failed evaluation saves its diff for the next turn even for an idle-only rule", async t => {
+  const tick = clock(t);
+  const f = fixture(t);
+  f.rule.on = "thread.idle";
+  await f.fail();
+  assert.equal(f.children.length, 0);
+  tick(130);
+  started(f, 2, 120);
+  await f.idle();
+  assert.match(f.logs.join(" "), /delta contains 0/);
   assert.equal(f.children.length, 0);
 });
 
-test("dispatch timeout proceeds, clears the previous baseline and ignores a late SDK response", async t => {
+test("pending and idle claim the same change on a checkout with pre-existing edits", async t => {
+  const tick = clock(t);
   const f = fixture(t);
-  await f.dispatch();
-  const release = Promise.withResolvers();
-  f.state.beforeRpc = () => release.promise;
-  const started = performance.now();
-  assert.deepEqual(await f.dispatch(), { action: "proceed" });
-  assert.ok(performance.now() - started < 4000);
-  release.resolve();
-  f.state.beforeRpc = undefined;
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.db.prepare("SELECT maps FROM dispatch_baselines").get().maps, null);
-  assert.match((await f.cli("check", "parent")).stdout, /no dispatch baseline; using full current diff/);
+  f.state.paths = [file("old.sql")];
+  await f.created();
+  tick(130);
+  started(f, 2, 120);
+  f.state.paths.push(file("new.ts"));
+  await f.pending();
   await f.idle();
-  assert.match(f.logs.join(" "), /no dispatch baseline/);
   assert.equal(f.children.length, 1);
-});
-
-test("dispatch caches rule eligibility and skips Git for projects without diff rules", async t => {
-  const f = fixture(t);
-  f.rule.when = {};
-  const reads = t.mock.method(f.sdk.projects, "get");
-  await f.dispatch();
-  await f.dispatch();
-  assert.equal(reads.mock.callCount(), 1);
-  assert.equal(f.calls.length, 0);
-  f.thread.environmentId = "other";
-  f.sdk.projects.get = async () => { throw Error("unavailable"); };
-  assert.deepEqual(await f.dispatch(), { action: "proceed" });
-  assert.equal(f.db.prepare("SELECT maps FROM dispatch_baselines").get().maps, null);
+  assert.equal(f.requests.length, 1);
+  assert.match((await f.cli("check", "parent")).stdout, /already fired/);
 });
 
 test("failures dedupe by request even across diff edits and correlate only their own errors", async t => {

@@ -48,11 +48,7 @@ export function describeMatch(rule: Rule, s: Subject, files: FileChange[]) {
   if (rule.when.changed || rule.when.codeChanged) facts.push(files.length + " matching changed files");
   return facts.join(", ");
 }
-export function fingerprint(files: FileChange[], turnId: string, includeKind = false) {
-  const revisions = files.map(f => {
-    const identity = [f.path.replaceAll("\\", "/"), f.revision];
-    if (includeKind) identity.push(f.changeKind);
-    return JSON.stringify(identity);
-  }).sort();
+export function fingerprint(files: FileChange[], turnId: string) {
+  const revisions = files.map(f => JSON.stringify([f.path.replaceAll("\\", "/"), f.revision])).sort();
   return createHash("sha256").update(JSON.stringify(revisions.length ? ["diff", revisions] : ["turn", turnId])).digest("hex");
 }

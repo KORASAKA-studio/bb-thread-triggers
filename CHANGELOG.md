@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Capture per-path idle baselines before provider dispatch with a two-second budget. Idle globs and prompts use the path delta, including restored files. Dry runs and logs explain full-diff fallback.
+- Removed the message admission hook. Capture first-turn baselines asynchronously on thread creation and roll them forward after idle or failure, even when no rule fires.
+- Compare capture times with turn start times. Logs and dry runs report either a per-path delta or the reason for full-diff fallback.
+- Use one path-and-revision fingerprint across idle and pending events. Look up pre-turn rejection messages by failed request ID.
 - Inherit the parent's sidebar section or select a section by ID or name with `run.section`.
 - Require HTTPS for authenticated webhooks outside loopback. Validate and compile changed-file globs when loading rules.
 - Evaluate each failed request from the turn failure event and correlate error details to that failure. Continue evaluating rules when model or output reads fail.

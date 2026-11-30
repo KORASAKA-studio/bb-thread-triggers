@@ -11,10 +11,21 @@ export function createHistory(bb: BbPluginApi) {
     fingerprint TEXT NOT NULL, PRIMARY KEY(thread,environment,request,base)
   ) WITHOUT ROWID`, `CREATE TABLE dispatch_baselines (
     thread TEXT PRIMARY KEY, environment TEXT, generation TEXT NOT NULL, request TEXT, maps TEXT
+  ) WITHOUT ROWID`, `CREATE TABLE lifecycle_baselines (
+    thread TEXT NOT NULL, environment TEXT NOT NULL, base TEXT NOT NULL, origin TEXT NOT NULL,
+    boundaryAt INTEGER NOT NULL, capturedAt INTEGER NOT NULL, ref TEXT NOT NULL, paths TEXT,
+    PRIMARY KEY (thread, environment, base, origin)
   ) WITHOUT ROWID`]);
-  const begin = db.prepare("INSERT OR REPLACE INTO dispatch_baselines VALUES(?,?,?,?,NULL)");
-  const save = db.prepare("UPDATE dispatch_baselines SET maps=? WHERE thread=? AND generation=?");
-  const lookup = db.prepare("SELECT maps FROM dispatch_baselines WHERE thread=? AND environment=?");
+  const save = db.prepare(`INSERT INTO lifecycle_baselines VALUES(?,?,?,?,?,?,?,?)
+    ON CONFLICT(thread,environment,base,origin) DO UPDATE SET boundaryAt=excluded.boundaryAt,
+      capturedAt=excluded.capturedAt,ref=excluded.ref,paths=excluded.paths
+    WHERE excluded.boundaryAt>=boundaryAt AND excluded.capturedAt>=capturedAt`);
+  const recentOrigins = `SELECT origin FROM lifecycle_baselines WHERE thread=? AND environment=? AND base=?
+    ORDER BY boundaryAt DESC, capturedAt DESC LIMIT 2`;
+  const prune = db.prepare("DELETE FROM lifecycle_baselines WHERE thread=? AND environment=? AND base=? AND origin NOT IN (" + recentOrigins + ")");
+  const lookup = db.prepare(`SELECT capturedAt,ref,paths FROM lifecycle_baselines
+    WHERE thread=? AND environment=? AND base=? AND origin<>? AND boundaryAt<=?
+    ORDER BY boundaryAt DESC, capturedAt DESC LIMIT 1`);
   const claim = db.prepare("INSERT OR IGNORE INTO triggers VALUES(?,?,?,?,NULL,?,?)");
   const key = " WHERE rule=? AND parent=? AND fingerprint=?";
   const seen = db.prepare("SELECT 1 FROM triggers" + key);
@@ -22,13 +33,15 @@ export function createHistory(bb: BbPluginApi) {
   const webhook = db.prepare("UPDATE triggers SET webhookStatus=?" + key);
   const recent = db.prepare("SELECT time, rule, parent, child, spawnStatus, webhookStatus FROM triggers ORDER BY rowid DESC LIMIT ?");
   return {
-    beginDispatch: (thread: string, env: string | null, generation: string, request: string | null) =>
-      begin.run(thread, env, generation, request),
-    saveBaseline: (thread: string, generation: string, maps: Baseline[]) =>
-      save.run(JSON.stringify(maps), thread, generation),
-    baselines: (thread: string, env: string | null): Baseline[] => {
-      const row = lookup.get(thread, env) as { maps: string | null } | undefined;
-      return row?.maps ? JSON.parse(row.maps) : [];
+    saveBaseline(thread: string, env: string, base: string, origin: string, boundaryAt: number, snapshot: Baseline) {
+      const key = [thread, env, base];
+      save.run(...key, origin, boundaryAt, snapshot.capturedAt, snapshot.ref, snapshot.paths && JSON.stringify(snapshot.paths));
+      prune.run(...key, ...key);
+    },
+    baseline(thread: string, env: string, base: string, origin: string, endAt: number): Baseline | undefined {
+      const row = lookup.get(thread, env, base, origin, endAt) as
+        { capturedAt: number; ref: string; paths: string | null } | undefined;
+      if (row) return { ...row, paths: row.paths && JSON.parse(row.paths) };
     },
     claim: (id: string[], run: boolean, hook: boolean) => Boolean(claim.run(new Date().toISOString(), ...id, run ? "pending" : null, hook ? "pending" : null).changes),
     seen: (id: string[]) => Boolean(seen.get(...id)),

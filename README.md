@@ -64,7 +64,7 @@ Both scopes apply. A valid project rule replaces the entire global rule with the
 | `when.title` | JavaScript regular expression string for the parent title, including its fallback title. |
 | `when.providers` | List of allowed parent provider IDs. |
 | `when.changed` | List of picomatch globs over repository-relative paths. At least one file must match an inclusion and survive every exclusion (`!pattern`). With exclusions alone, inclusion defaults to all files. Use slash-separated patterns. Dotfiles participate. The loader compiles each pattern and reports invalid or empty patterns, including a bare `!`. |
-| `when.codeChanged` | True requires a nonempty file list after filtering. On idle, this list comes from the dispatch delta when available. |
+| `when.codeChanged` | True requires a nonempty file list after filtering. On idle, this list comes from the turn delta when available. |
 | `when.base` | Merge-base branch override. Defaults to the workspace's default branch from the Git plugin. |
 | `run` | Child thread action. Specify this, `webhook`, or both. |
 | `run.title` | Title template. Default is `{{rule.name}}: {{thread.title}}`. |
@@ -100,12 +100,12 @@ Use `{{name}}` in prompts and titles. Spaces inside the braces are optional. Unk
 | `thread.provider`, `thread.model` | Parent provider ID and resolved model. |
 | `project.id`, `project.name` | Parent project ID and name. |
 | `event`, `rule.name` | Triggering event and effective rule name. |
-| `changedFiles` | Matching paths from the dispatch delta on idle, or the full comparison when the baseline is missing and for other events. Each path appears on one line as `path (+a -d)`. |
+| `changedFiles` | Matching paths from the turn delta on idle, or the full comparison when the baseline is missing and for other events. Each path appears on one line as `path (+a -d)`. |
 | `changedCount` | Number of matching files. |
 | `diffStat` | Git's short summary for the full comparison. |
 | `baseRef` | Resolved merge-base reference or selected branch. |
 | `outputTail` | Last 4,000 UTF-16 code units of the parent's last assistant output, empty if the output read fails. |
-| `error` | For a failure, the provider error classification, code and HTTP status when supplied, or an error message scoped to the failed provider turn. Empty when correlation is unavailable. |
+| `error` | For a failure, the provider error classification, code and HTTP status when supplied, or an error message scoped to the failed provider turn. For a rejection before the provider turn starts, the message comes from the rejection with the same request ID. Empty when correlation is unavailable. |
 
 When a prompt uses neither `changedFiles` nor `outputTail`, a footer supplies the parent ID and up to 20 matching paths. Use `{{changedFiles}}` explicitly for the complete list.
 
@@ -123,11 +123,12 @@ Without `--project`, rules and validate use the CLI's project context when avail
 ## Delivery and limitations
 
 - Git's `all` comparison includes committed branch changes since the merge base, uncommitted changes and untracked files. It describes the shared environment at evaluation time. Other threads can change that environment.
-- Before a message reaches the provider, the `message.dispatch` hook looks for enabled rules that use `changed` or `codeChanged`. It caches that decision and the required comparison branches for 30 seconds per project and environment. For each idle comparison, SQLite stores the changed paths, revisions and change kinds. The latest dispatch for the thread wins, including steers. The hook always proceeds and has a two-second capture budget.
-- On idle the handler reads its saved baseline before any asynchronous work. It compares the current diff with that baseline and applies path globs to paths that entered or left the diff, changed revision, or changed kind. For example, an existing SQL change and a new CSS edit trigger only the CSS reviewer when each reviewer filters its own file type. Line counts describe the current Git comparison. A path restored to its base state appears with `(+0 -0)`.
-- A timeout, missing environment, installation mid-turn or unavailable baseline for the selected comparison falls back to the full current diff. The log and `check` report this fallback. Changes from another thread in the same checkout during the interval can enter the delta. bb operations that bypass the dispatch hook (such as explicit Send-now or resending an edited message) cannot refresh the stored baseline.
+- Thread Triggers subscribes to lifecycle notifications. Message admission runs independently of the plugin. For projects with an enabled changed-file condition, `thread.created` starts an asynchronous first-turn capture. Idle and failure evaluations save the observed per-path revisions and change kinds for the next turn, including when every rule skips. SQLite keeps the two most recent captures per thread, environment and comparison base.
+- The capture time is when the Git read returns. At idle, the plugin looks up the completed turn's start in bb's event history (`turn/started` or `client/turn/requested`). Only a capture strictly before that start qualifies. A missing or late capture, an unknown start time, or a restart without a qualifying capture uses the full current diff. Both the log and `check` explain the selected mode.
+- With a timely baseline, globs and prompts use paths that entered or left the diff, changed revision, or changed kind. An existing SQL change and a new CSS edit therefore trigger only the CSS reviewer when each reviewer filters its own file type. Line counts describe the current Git comparison. A path restored to its base state appears with `(+0 -0)`.
+- Edits made by a user or another thread in the same checkout between turns are attributed to the next turn. Concurrent edits can also appear in its delta. Use separate Git worktrees for isolation.
 - Git-dependent filters skip non-Git environments, unavailable comparisons and truncated file lists. The log and dry run explain the skip. Rules without those filters can act with empty diff context.
-- SQLite reserves each rule, parent ID and fingerprint before taking action. Idle events fingerprint the dispatch delta when available, otherwise the full diff. Empty comparisons use the interaction turn ID or latest recorded turn. Failure rules consume the single `turn.failed` notification and deduplicate by its request ID even on dirty trees. Separate failed requests can each trigger the same rule.
+- SQLite reserves each rule, parent ID and fingerprint before taking action. Idle and pending events fingerprint the same sorted paths and revisions from the full current diff in both baseline modes. The filtered turn delta determines idle eligibility and prompt content. Empty comparisons use the interaction turn ID or latest recorded turn. Failure rules consume the single `turn.failed` notification and deduplicate by its request ID even on dirty trees. Separate failed requests can each trigger the same rule.
 - A claim covers both actions and all subscribed event types. A later edit can produce another review. Repeated events, failed deliveries and process restarts preserve the claim. An interrupted dispatch may leave a pending history entry. There is no automatic retry. A webhook times out after ten seconds and redirects are never followed.
 - Model IDs, reasoning levels and permissions depend on the selected provider. A child requires a reusable parent environment. A dry run previews the current state and cannot reconstruct a historical diff.
 

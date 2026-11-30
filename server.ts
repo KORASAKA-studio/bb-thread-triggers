@@ -1,4 +1,4 @@
-import { registerBaseline, turnDelta } from "./src/baseline.ts";
+import { baselineBases, captureMap, turnDelta, turnStart } from "./src/baseline.ts";
 import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { eventSchema, type EventName } from "./src/rules.ts";
@@ -8,7 +8,7 @@ import { loadRules, pathApi, readDiff, readText } from "./src/host.ts";
 import { createHistory } from "./src/history.ts";
 
 type Thread = PluginThreadEventPayloads["thread.idle"]["thread"];
-type Details = { output?: string | null; error?: string | null; turnId?: string; failedRequest?: string };
+type Details = { output?: string | null; error?: string | null; turnId?: string; failedRequest?: string; observedAt?: number };
 const usage = {
   rules: "rules [--project <id>] [--json]", validate: "validate [--project <id>]",
   check: "check <threadId> [--event thread.idle]", history: "history [--limit N] [--json]",
@@ -23,7 +23,19 @@ export default function register(bb: BbPluginApi) {
     webhookSecret: { type: "string", label: "Webhook bearer token", secret: true },
   });
   const history = createHistory(bb);
-  registerBaseline(bb, history, async () => (await settings.get()).globalRulesPath, signal);
+  bb.events.on("thread.created", async ({ thread }) => {
+    const env = thread.environmentId;
+    if (!env || signal.aborted || thread.originPluginId === bb.pluginId) return;
+    try {
+      const config = await settings.get();
+      const loaded = await loadRules(bb, config.globalRulesPath, signal, thread.projectId, env);
+      const bases = baselineBases(loaded.rules, thread.projectId, loaded.project?.name ?? "");
+      await Promise.all(bases.map(async base => {
+        const diff = await readDiff(bb, env, signal, base || undefined);
+        if (!signal.aborted) history.saveBaseline(thread.id, env, base, "created", thread.createdAt, captureMap(diff, Date.now()));
+      }));
+    } catch { if (!signal.aborted) bb.log.warn(thread.id + ": creation baseline unavailable"); }
+  });
 
   async function latestRequest(threadId: string, signal: AbortSignal) {
     const [row] = await bb.sdk.threads.events.list({ threadId, signal, types: ["client/turn/requested"], order: "desc", limit: "1" });
@@ -34,8 +46,7 @@ export default function register(bb: BbPluginApi) {
     const threadId = thread.id;
     const messages: string[] = [];
     let owned = isOwnChild(bb.pluginId, thread.originPluginId);
-    // Freeze this dispatch before any SDK read can yield to the next dispatch.
-    const baselines = event === "thread.idle" ? history.baselines(threadId, thread.environmentId) : [];
+    const endAt = details.observedAt ?? thread.updatedAt ?? Date.now();
     signal.throwIfAborted();
     if (!owned) owned = isOwnChild(bb.pluginId, thread.originPluginId, await bb.sdk.threads.getPluginMetadata({ threadId, signal }));
     if (owned && !dry) return messages;
@@ -51,7 +62,12 @@ export default function register(bb: BbPluginApi) {
     const subject = { projectId: thread.projectId, projectName: loaded.project?.name ?? "",
       title: thread.title ?? thread.titleFallback ?? "", provider: thread.providerId,
       model: options?.model ?? "", parentThreadId: thread.parentThreadId, ownChild: owned, event };
+    const bases = baselineBases(loaded.rules, thread.projectId, subject.projectName);
+    const start = event === "thread.idle" && bases.length
+      ? await turnStart(bb, threadId, endAt, signal).catch(() => undefined) : undefined;
+    const origin = event === "thread.failed" ? "failed:" + details.failedRequest : "idle:" + (start?.seq ?? endAt);
     const diffs = new Map<string, Diff>();
+    const captureTimes = new Map<string, number>();
     let turn = details.turnId;
     const failedRequest = details.failedRequest ?? (dry && event === "thread.failed" ? await latestRequest(threadId, signal) : undefined);
     for (const rule of loaded.rules) {
@@ -61,21 +77,24 @@ export default function register(bb: BbPluginApi) {
         let diff = diffs.get(base);
         if (!diff) {
           diff = await readDiff(bb, thread.environmentId, signal, rule.when.base);
+          captureTimes.set(base, Date.now());
           diffs.set(base, diff);
         }
         let candidates = diff.files;
-        let hasBaseline = false;
         if (event === "thread.idle" && !diff.problem) {
-          const baseline = baselines.find(b => b.base === base && b.ref === diff.base);
-          if (baseline) {
+          signal.throwIfAborted();
+          const baseline = thread.environmentId && history.baseline(threadId, thread.environmentId, base, origin, endAt);
+          let mode: string;
+          if (start && baseline && baseline.paths && baseline.ref === diff.base && baseline.capturedAt < start.createdAt) {
             candidates = turnDelta(diff.files, baseline.paths);
-            hasBaseline = true;
-            if (dry) messages.push(rule.name + ": dispatch delta contains " + candidates.length + " changed paths");
+            mode = "pre-turn baseline; delta contains " + candidates.length + " changed paths";
           } else {
-            const note = rule.name + ": no dispatch baseline; using full current diff";
-            if (dry) messages.push(note);
-            else if (rule.enabled && rule.on.includes(event)) bb.log.info(note);
+            const why = !start ? "turn start unavailable" :
+              baseline && baseline.capturedAt >= start.createdAt ? "baseline captured too late" : "no usable baseline";
+            mode = why + "; using full current diff";
           }
+          if (dry) messages.push(rule.name + ": " + mode);
+          else if (rule.enabled && rule.on.includes(event)) bb.log.info(rule.name + ": " + mode);
         }
         const { files, reasons } = match(rule, subject, { ...diff, files: candidates });
         if (!subject.model && rule.run?.skipIfSameModel) {
@@ -87,12 +106,12 @@ export default function register(bb: BbPluginApi) {
         if (event === "thread.failed") {
           if (failedRequest) turn = "request:" + failedRequest;
           else reasons.push("no failed request identity for dedupe");
-        } else if (!reasons.length && !candidates.length && !turn) {
+        } else if (!reasons.length && !diff.files.length && !turn) {
           const [row] = await bb.sdk.threads.events.list({ ...args, types: ["turn/started", "turn/completed"], order: "desc", limit: "1" });
           if (row?.scope.kind === "turn") turn = row.scope.turnId;
           else reasons.push("no turn identity for dedupe");
         }
-        const key = [rule.name, threadId, fingerprint(event === "thread.failed" ? [] : candidates, turn ?? "", hasBaseline)];
+        const key = [rule.name, threadId, fingerprint(event === "thread.failed" ? [] : diff.files, turn ?? "")];
         signal.throwIfAborted();
         if (!reasons.length && history.seen(key)) reasons.push("already fired for this fingerprint");
         if (reasons.length) {
@@ -182,6 +201,14 @@ export default function register(bb: BbPluginApi) {
         if (!signal.aborted) bb.log.warn(message);
       }
     }
+    if (!dry && !signal.aborted && thread.environmentId && (event === "thread.idle" || event === "thread.failed")) {
+      for (const base of bases) {
+        const diff = diffs.get(base);
+        const capturedAt = captureTimes.get(base);
+        if (diff && capturedAt !== undefined)
+          history.saveBaseline(threadId, thread.environmentId, base, origin, endAt, captureMap(diff, capturedAt));
+      }
+    }
     return messages;
   }
   async function handle(thread: Thread, event: EventName, details: Details) {
@@ -193,21 +220,23 @@ export default function register(bb: BbPluginApi) {
   bb.events.on("turn.failed", async p => {
     if (signal.aborted) return;
     try {
+      const observedAt = Date.now();
       const thread = await bb.sdk.threads.get({ threadId: p.threadId, signal });
       let error = p.errorInfo ? [p.errorInfo.category, p.errorInfo.providerCode, p.errorInfo.httpStatusCode]
         .filter(value => value != null).join(" / ") : "";
-      if (!error && p.turnId) {
+      if (!error) {
         let beforeSeq: string | undefined;
         while (!signal.aborted) {
           const rows = await bb.sdk.threads.events.list({ threadId: p.threadId, signal, beforeSeq,
-            order: "desc", limit: "50", types: ["system/error", "provider/error"] }).catch(() => []);
-          const row = rows.find(r => r.scope.kind === "turn" && r.scope.turnId === p.turnId);
-          if (row?.type === "system/error" || row?.type === "provider/error") { error = row.data.message; break; }
+            order: "desc", limit: "50", types: p.turnId ? ["system/error", "provider/error"] : ["client/turn/rejected"] }).catch(() => []);
+          const row = rows.find(r => p.turnId ? r.scope.kind === "turn" && r.scope.turnId === p.turnId :
+            r.type === "client/turn/rejected" && r.data.requestId === p.requestId);
+          if (row?.type === "system/error" || row?.type === "provider/error" || row?.type === "client/turn/rejected") { error = row.data.message; break; }
           if (rows.length < 50) break;
           beforeSeq = String(rows[rows.length - 1].seq);
         }
       }
-      await handle(thread, "thread.failed", { failedRequest: p.requestId, error });
+      await handle(thread, "thread.failed", { failedRequest: p.requestId, error, observedAt });
     } catch { if (!signal.aborted) bb.log.warn(p.threadId + ": cannot inspect failed request"); }
   });
   bb.events.on("interaction.pending", p => handle(p.thread, "interaction.pending", { turnId: p.interaction.turnId ?? undefined }));
