@@ -8,7 +8,7 @@ import { render, renderPrompt } from "../src/template.ts";
 const spec = { name: "review", on: "thread.idle", run: { provider: "codex", model: "one", prompt: "Review" } };
 const parse = (...rules) => parseRules(JSON.stringify({ version: 1, rules }), "project.json");
 const rule = parse(spec).rules[0];
-const subject = { event: "thread.idle", provider: "codex", model: "one", projectId: "p", projectName: "App", title: "fix button" };
+const subject = { event: "thread.idle", provider: "codex", model: "one", projectId: "p", projectName: "App", title: "fix button", threadId: "thr_parent", lastAssistant: "" };
 const file = { path: "src/a.ts", additions: 1, deletions: 1, revision: "one" };
 const diff = { files: [file], stat: "", base: "main" };
 
@@ -50,6 +50,47 @@ test("event arrays, project id/name, title and provider conditions", () => {
     when: { projects: ["App"], providers: ["codex"], title: "^fix" } }).rules[0];
   assert.deepEqual(match(multi, { ...subject, event: "thread.failed" }, diff).reasons, []);
   assert.equal(match(multi, { ...subject, title: "", projectName: "", provider: "" }, diff).reasons.length, 4);
+});
+test("match and threads accept nonempty strings in their documented shapes", () => {
+  const single = parse({ ...spec, match: "[ready]", when: { threads: ["thr_parent"] } });
+  assert.deepEqual(single.errors, []);
+  assert.deepEqual(single.rules[0].match, ["[ready]"]);
+  assert.deepEqual(single.rules[0].when.threads, ["thr_parent"]);
+  const multiple = parse({ ...spec, match: ["first", "second"] });
+  assert.deepEqual(multiple.errors, []);
+  assert.deepEqual(multiple.rules[0].match, ["first", "second"]);
+
+  for (const fields of [
+    ...[null, 123, "", [], ["ok", ""], ["ok", false]].map(match => ({ match })),
+    ...[null, "thr_parent", [], [""], [123]].map(threads => ({ when: { threads } })),
+    { when: { match: "ready" } },
+  ]) {
+    const result = parse({ ...spec, ...fields, name: "invalid" }, spec);
+    assert.equal(result.errors.length, 1);
+    assert.deepEqual(result.rules, [rule]);
+  }
+});
+test("assistant text and exact triggering thread ID combine with other filters", () => {
+  const filtered = parse({ ...spec, topLevelOnly: false, match: ["other phrase", "[READY]."],
+    when: { threads: ["thr_other", "thr_parent"], projects: ["App"], title: "^fix (button|menu)$",
+      providers: ["codex"], codeChanged: true } }).rules[0];
+  const eligible = { ...subject, lastAssistant: "Review [ReAdY]. Proceed", parentThreadId: "thr_ancestor" };
+  assert.deepEqual(match(filtered, eligible, diff).reasons, []);
+  assert.deepEqual(match(filtered, { ...eligible, lastAssistant: "Other Phrase" }, diff).reasons, []);
+  const byId = { ...filtered, when: { ...filtered.when, projects: ["p"] } };
+  assert.deepEqual(match(byId, eligible, diff).reasons, []);
+
+  for (const threadId of ["THR_PARENT", "thr_parent_suffix", "parent"]) {
+    assert.deepEqual(match(filtered, { ...eligible, threadId, parentThreadId: "thr_parent" }, diff).reasons,
+      ["thread outside threads filter"]);
+  }
+  for (const lastAssistant of ["", "Review READY.", "Review [READY]!", "fix button"]) {
+    assert.deepEqual(match(filtered, { ...eligible, lastAssistant }, diff).reasons,
+      ["latest assistant message fails match filter"]);
+  }
+  assert.equal(match(filtered, { ...eligible, event: "thread.failed", title: "Fix button", projectName: "app", provider: "other" },
+    { ...diff, files: [] }).reasons.length, 5);
+  assert.deepEqual(match(rule, subject, diff).reasons, []);
 });
 test("codeChanged uses filtered files and declines non-git or incomplete diffs", () => {
   const r = { ...rule, when: { codeChanged: true } };

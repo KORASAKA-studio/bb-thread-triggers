@@ -19,7 +19,7 @@ const glob = z.string().transform((pattern, ctx) => {
   }
 });
 const when = z.strictObject({
-  projects: list.optional(), providers: list.optional(), changed: z.array(glob).min(1).optional(),
+  projects: list.optional(), threads: list.optional(), providers: list.optional(), changed: z.array(glob).min(1).optional(),
   codeChanged: z.boolean().optional(), base: text.optional(),
   title: text.refine(value => {
     try { new RegExp(value); return true; } catch { return false; }
@@ -41,6 +41,7 @@ const webhook = z.strictObject({
 const schema = z.strictObject({
   name: text, enabled: z.boolean().default(true), topLevelOnly: z.boolean().default(true),
   on: z.union([eventSchema.transform(v => [v]), z.array(eventSchema).min(1)]),
+  match: z.union([text.transform(v => [v]), list]).optional(),
   when: when.default({}), run: run.optional(), webhook: webhook.optional(),
 }).refine(v => v.run || v.webhook, "Specify run, webhook, or both");
 

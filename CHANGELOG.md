@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `match` for case-insensitive literal matching against the full latest assistant message and `when.threads` for exact triggering-thread IDs.
 - Deliver idle actions when a clean checkout's resolved turn ID differs from the pending turn saved before a restart.
 - Correlate a pending interaction with the next idle evaluation by full diff when either turn ID is unavailable. Repeated notifications share one delivery, and the correlation expires across turns so a later restoration can trigger again.
 
