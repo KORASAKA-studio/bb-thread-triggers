@@ -8,7 +8,7 @@ import { loadRules, pathApi, readDiff, readText } from "./src/host.ts";
 import { createHistory } from "./src/history.ts";
 
 type Thread = PluginThreadEventPayloads["thread.idle"]["thread"];
-type Details = { output?: string | null; error?: string | null; turnId?: string; failedRequest?: string; observedAt?: number };
+type Details = { lastAssistant?: string | null; error?: string | null; turnId?: string; failedRequest?: string; observedAt?: number };
 const usage = {
   rules: "rules [--project <id>] [--json]", validate: "validate [--project <id>]",
   check: "check <threadId> [--event thread.idle]", history: "history [--limit N] [--json]",
@@ -62,11 +62,11 @@ export default function register(bb: BbPluginApi) {
     for (const error of loaded.errors) { messages.push(error); bb.log.warn(error); }
     if (!loaded.rules.length) return messages;
     const args = { threadId, signal };
-    const [options, output] = await Promise.all([
+    const [options, lastAssistant] = await Promise.all([
       bb.sdk.threads.defaultExecutionOptions(args).catch(() => null),
-      details.output ?? bb.sdk.threads.output(args).then(r => r.output ?? "").catch(() => ""),
+      details.lastAssistant ?? bb.sdk.threads.output(args).then(r => r.output ?? "").catch(() => ""),
     ]);
-    const subject = { projectId: thread.projectId, projectName: loaded.project?.name ?? "",
+    const subject = { threadId, lastAssistant, projectId: thread.projectId, projectName: loaded.project?.name ?? "",
       title: thread.title ?? thread.titleFallback ?? "", provider: thread.providerId,
       model: options?.model ?? "", parentThreadId: thread.parentThreadId, ownChild: owned, event };
     const bases = baselineBases(loaded.rules, thread.projectId, subject.projectName);
@@ -149,7 +149,7 @@ export default function register(bb: BbPluginApi) {
           "thread.model": subject.model, "project.id": thread.projectId, "project.name": subject.projectName,
           event, "rule.name": rule.name, changedCount: String(files.length), baseRef: diff.base,
           changedFiles: files.map(f => f.path + " (+" + f.additions + " -" + f.deletions + ")").join("\n"),
-          diffStat: diff.stat, outputTail: output.slice(-4000), error: details.error ?? "",
+          diffStat: diff.stat, outputTail: lastAssistant.slice(-4000), error: details.error ?? "",
         };
         let prompt = "";
         let spawnProblem = "";
@@ -240,7 +240,7 @@ export default function register(bb: BbPluginApi) {
     try { await evaluate(thread, event, details, false, signal); }
     catch { if (!signal.aborted) bb.log.warn(thread.id + " " + event + ": cannot evaluate thread"); }
   }
-  bb.events.on("thread.idle", p => handle(p.thread, "thread.idle", { output: p.lastAssistantText }));
+  bb.events.on("thread.idle", p => handle(p.thread, "thread.idle", { lastAssistant: p.lastAssistantText }));
   bb.events.on("turn.failed", async p => {
     if (signal.aborted) return;
     try {

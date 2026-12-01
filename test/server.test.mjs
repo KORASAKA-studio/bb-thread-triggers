@@ -212,6 +212,74 @@ test("pre-turn rejection lookup pages past newer failures and matches only the r
   assert.equal(f.requests[0].error, "rejection 1");
 });
 
+test("idle and check match full assistant text while rendering only the output tail", async t => {
+  const f = fixture(t);
+  delete f.rule.webhook;
+  f.rule.match = ["another phrase", "[READY]."];
+  Object.assign(f.rule.when, { threads: ["another", f.thread.id], projects: ["project"], title: "^fix$" });
+  const tail = "z".repeat(4000);
+  const lastAssistantText = "Review [ReAdY].\n" + tail;
+  const output = t.mock.method(f.sdk.threads, "output", async ({ threadId }) => {
+    assert.equal(threadId, f.thread.id);
+    return { output: lastAssistantText };
+  });
+
+  const preview = await f.cli("check", f.thread.id);
+  assert.match(preview.stdout, /review: matched.*thread ID matches.*latest assistant message matches/);
+  assert.ok(preview.stdout.includes(tail));
+  assert.doesNotMatch(preview.stdout, /\[ready\]/i);
+  assert.equal(f.children.length, 0);
+  await f.events["thread.idle"]({ thread: f.thread, lastAssistantText });
+  assert.equal(output.mock.callCount(), 1);
+  assert.equal(f.children.length, 1);
+  assert.equal(f.children[0].prompt, "thread.idle " + tail + "  a.ts (+1 -1)");
+});
+
+test("idle trusts supplied assistant text and falls back when it is unavailable", async t => {
+  const f = fixture(t);
+  delete f.rule.webhook;
+  f.thread.title = "ready for review";
+  f.rule.match = "ready for review";
+  const output = t.mock.method(f.sdk.threads, "output", async () => ({ output: "Ready for Review" }));
+
+  for (const lastAssistantText of ["Still working", ""]) {
+    await f.events["thread.idle"]({ thread: f.thread, lastAssistantText });
+  }
+  assert.equal(output.mock.callCount(), 0);
+  assert.equal(f.children.length, 0);
+
+  await f.events["thread.idle"]({ thread: f.thread, lastAssistantText: null });
+  assert.equal(output.mock.callCount(), 1);
+  assert.equal(f.children.length, 1);
+  assert.match(f.children[0].prompt, /thread.idle Ready for Review/);
+});
+
+test("failed and pending events use the output fallback and check rejects mismatched threads", async t => {
+  const f = fixture(t);
+  delete f.rule.webhook;
+  f.rule.match = "ready for review";
+  f.rule.when.threads = ["Parent"];
+  let latestOutput = "Ready for review";
+  f.sdk.threads.output = async () => ({ output: latestOutput });
+
+  assert.match((await f.cli("check", f.thread.id)).stdout, /review: skipped.*thread outside threads filter/);
+  await f.pending();
+  assert.equal(f.children.length, 0);
+
+  f.rule.when.threads = [f.thread.id];
+  latestOutput = null;
+  assert.match((await f.cli("check", f.thread.id)).stdout, /review: skipped.*latest assistant message fails match filter/);
+  await f.failedRequest("missing-output", { errorInfo: { category: "internal", providerCode: "ready for review" } });
+  assert.equal(f.children.length, 0);
+  f.sdk.threads.output = async () => { throw Error("output unavailable"); };
+  assert.match((await f.cli("check", f.thread.id)).stdout, /review: skipped.*latest assistant message fails match filter/);
+
+  f.sdk.threads.output = async () => ({ output: "Ready for review" });
+  await f.failedRequest("with-output", { errorInfo: { category: "internal" } });
+  await f.pending();
+  assert.deepEqual(f.children.map(child => child.prompt.split(" ")[0]), ["thread.failed", "interaction.pending"]);
+});
+
 test("output and model reads fail independently and preserve dispatch", async t => {
   const f = fixture(t);
   f.rule.run.skipIfSameModel = true;

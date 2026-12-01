@@ -2,7 +2,11 @@ version: 1
 rules:
   - name: general-review
     on: thread.idle
+    # Optional. Either phrase may appear anywhere in the latest assistant message.
+    # match: ["ready for review", "review requested"]
     when:
+      # Optional. Use exact IDs of threads that may trigger this reviewer.
+      # threads: ["thr_example"]
       codeChanged: true
       changed: ["**/*","!**/docs/**","!**/*.{md,mdx,rst,adoc}"]
     run:

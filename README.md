@@ -58,9 +58,11 @@ Both scopes apply. A valid project rule replaces the entire global rule with the
 | `name` | Required unique rule ID within the file. Used for overrides, history and dedupe. |
 | `enabled` | Defaults to true. False disables all actions for this rule. |
 | `on` | Required event or nonempty event list. Use `thread.idle`, `thread.failed` or `interaction.pending`. |
+| `match` | Optional nonempty string or nonempty list of nonempty strings. Any case-insensitive literal substring match in the full latest assistant message of the triggering thread passes. A missing message fails this filter. Omit `match` to allow any assistant output. |
 | `topLevelOnly` | Defaults to true. Set false to include threads with parents. This plugin's own children are always skipped, by origin or plugin metadata. |
-| `when` | Optional filters. All specified conditions must pass. |
+| `when` | Optional filters. All specified conditions must pass along with `match`, if present. |
 | `when.projects` | List of project IDs or names. An exact match with any entry passes. |
+| `when.threads` | Nonempty list of exact, case-sensitive IDs of threads that may trigger the rule. Use the ID of the thread being evaluated, which becomes the parent of any reviewer it spawns. |
 | `when.title` | JavaScript regular expression string for the parent title, including its fallback title. |
 | `when.providers` | List of allowed parent provider IDs. |
 | `when.changed` | List of picomatch globs over repository-relative paths. At least one file must match an inclusion and survive every exclusion (`!pattern`). With exclusions alone, inclusion defaults to all files. Use slash-separated patterns. Dotfiles participate. The loader compiles each pattern and reports invalid or empty patterns, including a bare `!`. |
