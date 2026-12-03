@@ -6,7 +6,7 @@ Choose the reviewer’s provider, model and prompt in a project or global rules 
 
 ## Requirements
 
-Use bb 0.50.1 and its built-in Git plugin for change-based rules. Child threads use your configured provider account, permissions and model allowance. Webhooks require an endpoint you trust.
+Use bb 0.50.1 through 0.51.x. Change-based rules use the built-in Git plugin. Child threads use your configured provider account, permissions and model allowance. Webhooks require an endpoint you trust.
 
 ## Name and trademarks
 

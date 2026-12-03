@@ -17,7 +17,7 @@ Or install from GitHub:
 bb plugin install git:https://github.com/KORASAKA-studio/bb-thread-triggers.git@main --yes
 ```
 
-Version 0.1.0 targets bb 0.50.1 and SDK 0.6.157. The plugin reads files on their bb host and uses the built-in Git plugin for diffs. Its runtime requires no shell or Git command-line scripts.
+This checkout supports bb 0.50.1 through 0.51.x and uses SDK 0.6.216 for type checking. The plugin reads files on their bb host and uses the built-in Git plugin for diffs. Its runtime requires no shell or Git command-line scripts.
 
 ## First rule
 
